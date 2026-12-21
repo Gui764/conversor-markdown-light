@@ -55,9 +55,12 @@ internal static class Program
     {
         var texto = (problema is null ? "" : problema + "\n\n") + Uso;
         if (AttachConsole(ConsoleDoProcessoPai))
+        {
             Console.Error.WriteLine("\n" + texto);
-        else
-            MessageBox.Show(texto, "Conversor Rápido", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return CodigoUsoErrado;
+        }
+        ApplicationConfiguration.Initialize();
+        MessageBox.Show(texto, "Conversor Rápido", MessageBoxButtons.OK, MessageBoxIcon.Information);
         return CodigoUsoErrado;
     }
 
@@ -68,7 +71,7 @@ internal static class Program
     private static int ModoLinhaDeComando(string[] args)
     {
         if (args.Length < 3)
-            return MostrarUso("Faltam a pasta de saída e os arquivos.");
+            return MostrarUso(args.Length == 2 ? "Faltam os arquivos para converter." : "Faltam a pasta de saída e os arquivos.");
 
         string saida;
         try

@@ -560,6 +560,132 @@ public sealed class TestesConversores : IDisposable
     }
 
     [Fact]
+    public async Task Planilha_grande_legitima_nao_e_confundida_com_ataque()
+    {
+        // Regressão da rodada 2: 300 mil linhas x 6 colunas eram recusadas pelo limite de elementos.
+        const int linhas = 250_000;
+        var arq = Caminho("grande.xlsx");
+        using (var doc = SpreadsheetDocument.Create(arq, SpreadsheetDocumentType.Workbook))
+        {
+            var livro = doc.AddWorkbookPart();
+            livro.Workbook = new S.Workbook();
+            var parte = livro.AddNewPart<WorksheetPart>();
+            using (var escritor = OpenXmlWriter.Create(parte))
+            {
+                escritor.WriteStartElement(new S.Worksheet());
+                escritor.WriteStartElement(new S.SheetData());
+                for (var r = 1; r <= linhas; r++)
+                {
+                    escritor.WriteStartElement(new S.Row());
+                    for (var c = 0; c < 6; c++)
+                    {
+                        escritor.WriteStartElement(new S.Cell { CellReference = $"{(char)('A' + c)}{r}" });
+                        escritor.WriteElement(new S.CellValue((r * 10 + c).ToString()));
+                        escritor.WriteEndElement();
+                    }
+                    escritor.WriteEndElement();
+                }
+                escritor.WriteEndElement();
+                escritor.WriteEndElement();
+            }
+            livro.Workbook.AppendChild(new S.Sheets(new S.Sheet { Name = "Dados", SheetId = 1, Id = livro.GetIdOfPart(parte) }));
+        }
+
+        var md = await Md(arq);
+
+        Assert.Contains($"| {linhas * 10} | {linhas * 10 + 1} |", md);
+    }
+
+    [Fact]
+    public async Task Html_script_com_fechamento_de_outra_tag_nao_vaza()
+    {
+        var arq = Caminho("misturado.html");
+        await File.WriteAllTextAsync(arq,
+            "<p>Antes</p><script>document.write('<style>x</style>VAZOU')</script><!-- comentário --><p>Depois</p>");
+
+        var md = await Md(arq);
+
+        Assert.Contains("Antes", md);
+        Assert.Contains("Depois", md);
+        Assert.DoesNotContain("VAZOU", md);
+        Assert.DoesNotContain("comentário", md);
+    }
+
+    [Theory]
+    [InlineData("- não é lista", @"\- não é lista")]
+    [InlineData("1. nem isto", @"1\. nem isto")]
+    [InlineData("> nem citação", @"\> nem citação")]
+    [InlineData("snake_case fica igual", "snake_case fica igual")]
+    [InlineData("_ênfase_", @"\_ênfase\_")]
+    [InlineData("ano 2026. ok", "ano 2026. ok")]
+    public void Escape_de_markdown(string entrada, string esperado) =>
+        Assert.Equal(esperado, ConversorRapido.Core.Md.Escapar(entrada));
+
+    [Theory]
+    [InlineData(@"..\fora")]
+    [InlineData("sub/pasta")]
+    [InlineData("")]
+    public void Gravar_recusa_nome_que_sai_da_pasta(string nome) =>
+        Assert.Throws<ArgumentException>(() => Conversor.GravarSemSobrescrever(nome, _pasta, "x", ".txt"));
+
+    [Fact]
+    public async Task Word_tabela_aninhada_nao_perde_conteudo()
+    {
+        var arq = Caminho("aninhada.docx");
+        W.TableCell Celula(params OpenXmlElement[] filhos) => new(filhos);
+        W.Paragraph P(string t) => new(new W.Run(new W.Text(t)));
+        using (var doc = WordprocessingDocument.Create(arq, WordprocessingDocumentType.Document))
+        {
+            var interna = new W.Table(new W.TableRow(Celula(P("texto interno"))));
+            doc.AddMainDocumentPart().Document = new W.Document(new W.Body(new W.Table(
+                new W.TableRow(Celula(P("A")), Celula(P("B"))),
+                new W.TableRow(Celula(P("antes"), interna, P("depois")), Celula(P("x"))))));
+        }
+
+        var md = await Md(arq);
+
+        Assert.Contains("| antes texto interno depois | x |", md);
+    }
+
+    [Fact]
+    public async Task Html_link_javascript_vira_texto_simples()
+    {
+        var arq = Caminho("js.html");
+        await File.WriteAllTextAsync(arq,
+            "<p><a href=\"JaVaScRiPt:alert(1)\">um</a> <a href='javascript:x()'>dois</a> <a href=\"https://ok.com\">três</a></p>");
+
+        var md = await Md(arq);
+
+        Assert.DoesNotContain("javascript", md, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("um", md);
+        Assert.Contains("dois", md);
+        Assert.Contains("[três](https://ok.com)", md);
+    }
+
+    [Theory]
+    [InlineData("vazio.json")]
+    [InlineData("vazio.xml")]
+    public async Task Json_e_xml_vazios_dao_erro_de_sem_texto(string nome)
+    {
+        var arq = Caminho(nome);
+        await File.WriteAllTextAsync(arq, "  \n");
+        var erro = await Assert.ThrowsAsync<ConversaoException>(() => Md(arq));
+        Assert.Contains("não há texto", erro.Message);
+    }
+
+    [Fact]
+    public async Task Arquivo_aberto_em_outro_programa_tem_mensagem_em_portugues()
+    {
+        var arq = Caminho("travado.txt");
+        await File.WriteAllTextAsync(arq, "oi");
+        using var trava = new FileStream(arq, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+        var r = await Conversor.ConverterAsync(arq, null);
+
+        Assert.Contains("aberto em outro programa", r.Erro);
+    }
+
+    [Fact]
     public void Relatorio_tambem_nunca_e_sobrescrito()
     {
         var a = Conversor.GravarSemSobrescrever("relatorio", _pasta, "um", ".txt");

@@ -261,9 +261,11 @@ internal static class Word
 
     private static void Tabela(StringBuilder sb, W.Table t, Contexto ctx)
     {
+        // Descendants (e não Elements): o texto de tabelas dentro da célula entra achatado na própria
+        // célula, em vez de sumir. O Markdown não tem tabela dentro de tabela.
         var linhas = t.Elements<W.TableRow>()
             .Select(tr => (IReadOnlyList<string>)tr.Elements<W.TableCell>()
-                .Select(c => string.Join(" ", c.Elements<W.Paragraph>()
+                .Select(c => string.Join(" ", c.Descendants<W.Paragraph>()
                     .Select(p => Inline(p, ctx, formatar: true).Trim())
                     .Where(s => s.Length > 0)))
                 .ToList())
@@ -299,7 +301,7 @@ internal static class Excel
             return "";
 
         var leitura = new Leitura(
-            livro.SharedStringTablePart?.SharedStringTable?.Elements<S.SharedStringItem>().Select(TextoDoItem).ToArray() ?? [],
+            StringsCompartilhadas(livro.SharedStringTablePart, ct),
             EstilosDeData(livro),
             livro.Workbook?.WorkbookProperties?.Date1904?.Value == true,
             ct);
@@ -319,6 +321,30 @@ internal static class Excel
                 sb.Append($"*(colunas depois da {ColunasMaximas}ª foram omitidas)*\n\n");
         }
         return sb.ToString();
+    }
+
+    /// <summary>Lê as strings compartilhadas em fluxo, item a item, sem montar a árvore inteira.</summary>
+    private static string[] StringsCompartilhadas(SharedStringTablePart? parte, CancellationToken ct)
+    {
+        if (parte is null)
+            return [];
+        var lista = new List<string>();
+        using var leitor = OpenXmlReader.Create(parte);
+        if (!leitor.Read())
+            return [];
+        while (!leitor.EOF)
+        {
+            if (leitor.ElementType == typeof(S.SharedStringItem) && leitor.IsStartElement)
+            {
+                if (lista.Count % 65_536 == 0)
+                    ct.ThrowIfCancellationRequested();
+                if (leitor.LoadCurrentElement() is S.SharedStringItem item)
+                    lista.Add(TextoDoItem(item));
+            }
+            else if (!leitor.Read())
+                break;
+        }
+        return lista.ToArray();
     }
 
     private static string TextoDoItem(S.SharedStringItem item) =>
@@ -580,13 +606,24 @@ internal static class Pdf
 internal static partial class Html
 {
     /// <summary>Aninhamento máximo de tags: acima disso o conversor fica quadrático ou estoura a pilha.</summary>
-    public const int ProfundidadeMaxima = 500;
+    public const int ProfundidadeMaxima = 1000;
 
-    // NonBacktracking: tempo linear garantido, mesmo com milhares de <script> sem fechar.
-    // Um <script> sem fechamento vai até o fim do arquivo, como no navegador.
-    private static readonly Regex SemConteudo = new(
-        @"<(script|style|noscript|template)\b[^>]*>.*?(</(script|style|noscript|template)\s*>|$)",
-        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.NonBacktracking);
+    // Uma regex por tag, cada uma com o próprio fechamento ("<script>x</style>y</script>" some inteiro).
+    // NonBacktracking: tempo linear garantido, mesmo com milhares de tags sem fechar.
+    // Sem fechamento, o conteúdo vai até o fim do arquivo, como no navegador.
+    private static readonly Regex[] SemConteudo = new[] { "script", "style", "noscript", "template" }
+        .Select(t => new Regex($@"<{t}(\s[^>]*)?>.*?(</{t}\s*>|$)",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.NonBacktracking))
+        .Append(new Regex("<!--.*?(-->|$)", RegexOptions.Singleline | RegexOptions.NonBacktracking))
+        .ToArray();
+
+    // href="javascript:…" (e vbscript:/data:) vira link sem destino: o .md não deve carregar código clicável.
+    private static readonly Regex[] HrefPerigoso =
+    [
+        new(@"\shref\s*=\s*""\s*(javascript|vbscript|data):[^""]*""", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking),
+        new(@"\shref\s*=\s*'\s*(javascript|vbscript|data):[^']*'", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking),
+        new(@"\shref\s*=\s*(javascript|vbscript|data):[^\s>]*", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking),
+    ];
 
     private static readonly Regex Tag = new(@"<(/?)([a-zA-Z][a-zA-Z0-9-]*)[^>]*>", RegexOptions.NonBacktracking);
 
@@ -599,8 +636,12 @@ internal static partial class Html
 
     public static string Converter(string caminho, CancellationToken ct)
     {
-        var html = SemConteudo.Replace(Arquivos.LerTexto(caminho), "");
-        ct.ThrowIfCancellationRequested();
+        var html = Arquivos.LerTexto(caminho);
+        foreach (var regex in SemConteudo.Concat(HrefPerigoso))
+        {
+            ct.ThrowIfCancellationRequested();
+            html = regex.Replace(html, "");
+        }
         if (Profundidade(html) > ProfundidadeMaxima)
             throw new ConversaoException("a estrutura do HTML é profunda demais para converter com segurança.");
 
@@ -730,12 +771,18 @@ internal static class Texto
 
     public static string Converter(string caminho, CancellationToken ct) => Arquivos.LerTexto(caminho);
 
-    public static string ConverterCodigo(string caminho, string linguagem) =>
-        Md.BlocoDeCodigo(Arquivos.LerTexto(caminho), linguagem);
+    /// <summary>Arquivo sem conteúdo devolve "" (vira o erro "não há texto"), não um bloco de código vazio.</summary>
+    public static string ConverterCodigo(string caminho, string linguagem)
+    {
+        var texto = Arquivos.LerTexto(caminho);
+        return string.IsNullOrWhiteSpace(texto) ? "" : Md.BlocoDeCodigo(texto, linguagem);
+    }
 
     public static string ConverterJson(string caminho, CancellationToken ct)
     {
         var texto = Arquivos.LerTexto(caminho);
+        if (string.IsNullOrWhiteSpace(texto))
+            return "";
         try
         {
             // MaxDepth padrão (64) recusa aninhamentos absurdos; aí o JSON aparece como está.

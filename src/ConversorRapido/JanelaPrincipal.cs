@@ -354,6 +354,7 @@ internal sealed class JanelaPrincipal : Form
             var pastas = caminhos.Where(Directory.Exists).ToList();
             var ignorados = arquivos.Count(a => !Conversor.Suportado(a));
             var adicionados = Adicionar(arquivos.Where(Conversor.Suportado));
+            var cortou = false;
 
             if (pastas.Count > 0)
             {
@@ -362,14 +363,10 @@ internal sealed class JanelaPrincipal : Form
                 AtualizarBotoes();
                 try
                 {
-                    var (achados, ign) = await Task.Run(() => ListarArquivos(pastas));
-                    if (achados.Count > ArquivosMaximosPorVez)
-                    {
-                        Status($"A pasta tem {achados.Count:N0} arquivos; só os primeiros {ArquivosMaximosPorVez:N0} entraram na fila.");
-                        achados.RemoveRange(ArquivosMaximosPorVez, achados.Count - ArquivosMaximosPorVez);
-                    }
+                    var (achados, ign, parou) = await Task.Run(() => ListarArquivos(pastas, ArquivosMaximosPorVez));
                     adicionados += Adicionar(achados);
                     ignorados += ign;
+                    cortou = parou;
                 }
                 finally
                 {
@@ -381,6 +378,8 @@ internal sealed class JanelaPrincipal : Form
             var msg = $"{adicionados} arquivo(s) adicionado(s)";
             if (ignorados > 0)
                 msg += $"; {ignorados} ignorado(s) (formato ainda não suportado na versão light)";
+            if (cortou)
+                msg += $". A pasta tem mais de {ArquivosMaximosPorVez:N0} arquivos: só os primeiros entraram na fila";
             Status(msg + ".");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
@@ -391,7 +390,9 @@ internal sealed class JanelaPrincipal : Form
     }
 
     /// <summary>Varre pastas (com subpastas) atrás de arquivos suportados, pulando lixo do sistema e .md.</summary>
-    internal static (List<string> Achados, int Ignorados) ListarArquivos(IEnumerable<string> pastas)
+    /// <remarks>Para no <paramref name="maximo"/>: arrastar "C:\" não varre o disco inteiro.</remarks>
+    internal static (List<string> Achados, int Ignorados, bool Cortou) ListarArquivos(
+        IEnumerable<string> pastas, int maximo)
     {
         var opcoes = new EnumerationOptions
         {
@@ -410,13 +411,17 @@ internal sealed class JanelaPrincipal : Form
                 if (LixoDoSistema.Contains(nome) || nome.StartsWith("~$", StringComparison.Ordinal)
                     || nome.StartsWith('.') || Path.GetExtension(nome).Equals(".md", StringComparison.OrdinalIgnoreCase))
                     continue;
-                if (Conversor.Suportado(arq))
-                    achados.Add(arq);
-                else
+                if (!Conversor.Suportado(arq))
+                {
                     ignorados++;
+                    continue;
+                }
+                if (achados.Count == maximo)
+                    return (achados, ignorados, true);
+                achados.Add(arq);
             }
         }
-        return (achados, ignorados);
+        return (achados, ignorados, false);
     }
 
     private int Adicionar(IEnumerable<string> caminhos)
@@ -811,7 +816,12 @@ internal sealed class JanelaPrincipal : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (_ocupado)
+        if (_ocupado && e.CloseReason != CloseReason.UserClosing)
+        {
+            // Desligamento ou logoff do Windows: não segura o sistema; cancela e deixa fechar.
+            _cancelar?.Cancel();
+        }
+        else if (_ocupado)
         {
             if (!_fecharAoTerminar)
             {

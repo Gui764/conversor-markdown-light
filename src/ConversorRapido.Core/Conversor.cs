@@ -32,6 +32,9 @@ public static partial class Conversor
     /// <summary>Tamanho máximo do Markdown gerado, em caracteres (protege contra "bombas" de saída).</summary>
     public const int LimiteSaida = 100_000_000;
 
+    private const int ErroDeCompartilhamento = 32; // ERROR_SHARING_VIOLATION
+    private const int ErroDeTrava = 33;            // ERROR_LOCK_VIOLATION
+
     private delegate Task<string> Funcao(string caminho, CancellationToken ct);
 
     private static Funcao Sincrono(Func<string, CancellationToken, string> f) => (c, ct) => Task.FromResult(f(c, ct));
@@ -103,7 +106,15 @@ public static partial class Conversor
         {
             throw new ConversaoException("faltou memória: o arquivo é grande demais para a versão light.", e);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (IOException e) when ((e.HResult & 0xFFFF) is ErroDeCompartilhamento or ErroDeTrava)
+        {
+            throw new ConversaoException("o arquivo está aberto em outro programa; feche-o e tente de novo.", e);
+        }
+        catch (UnauthorizedAccessException e)
+        {
+            throw new ConversaoException("sem permissão para ler o arquivo.", e);
+        }
+        catch (IOException e)
         {
             throw new ConversaoException("não foi possível ler o arquivo: " + e.Message, e);
         }
@@ -158,8 +169,12 @@ public static partial class Conversor
     /// Grava <paramref name="conteudo"/> em "nome.ext", "nome (2).ext"… dentro de <paramref name="pasta"/>
     /// (criada se preciso), sem sobrescrever. Devolve o caminho gravado.
     /// </summary>
+    /// <exception cref="ArgumentException"><paramref name="nome"/> contém pasta ou caracteres inválidos.</exception>
     public static string GravarSemSobrescrever(string nome, string pasta, string conteudo, string extensao)
     {
+        // Impede "..\..\algo": o nome nunca pode sair da pasta escolhida.
+        if (nome.Length == 0 || Path.GetFileName(nome) != nome || nome.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new ArgumentException("nome de arquivo inválido.", nameof(nome));
         Directory.CreateDirectory(pasta);
         return Arquivos.GravarSemSobrescrever(nome, pasta, conteudo, extensao);
     }
@@ -355,7 +370,8 @@ internal static class Pacote
                 if (declarado > limite)
                     throw Grande(limite);
             }
-            foreach (var entrada in zip.Entries)
+            // Só as partes XML importam: imagens e anexos (um BMP em branco comprime >1000:1) nem são lidos.
+            foreach (var entrada in xmls)
             {
                 if (entrada.Length > TamanhoParaChecarRazao
                     && entrada.Length / Math.Max(1, entrada.CompressedLength) > RazaoMaxima)
@@ -366,10 +382,18 @@ internal static class Pacote
             foreach (var entrada in xmls)
             {
                 ct.ThrowIfCancellationRequested();
-                VerificarXml(entrada, orcamento, limite);
+                VerificarXml(entrada, orcamento, limite, contarElementos: !LidaEmFluxo(entrada));
             }
         }
     }
+
+    /// <summary>
+    /// As planilhas são lidas em fluxo (OpenXmlReader), sem montar a árvore na memória: para elas
+    /// valem só o limite de bytes e o de profundidade. Contar elementos recusaria planilhas legítimas.
+    /// </summary>
+    private static bool LidaEmFluxo(ZipArchiveEntry e) =>
+        e.FullName.StartsWith("xl/worksheets/", StringComparison.OrdinalIgnoreCase)
+        || e.FullName.Equals("xl/sharedStrings.xml", StringComparison.OrdinalIgnoreCase);
 
     private static bool EhXml(ZipArchiveEntry e) =>
         e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
@@ -378,7 +402,7 @@ internal static class Pacote
     private static ConversaoException Grande(long limite) =>
         new($"o conteúdo descompactado passa de {limite / Conversor.Megabyte} MB (possível \"zip bomb\").");
 
-    private static void VerificarXml(ZipArchiveEntry entrada, Orcamento orcamento, long limite)
+    private static void VerificarXml(ZipArchiveEntry entrada, Orcamento orcamento, long limite, bool contarElementos)
     {
         var config = new XmlReaderSettings
         {
@@ -397,7 +421,7 @@ internal static class Pacote
                     continue;
                 if (leitor.Depth > ProfundidadeMaxima)
                     throw new ConversaoException("a estrutura do arquivo é profunda demais para ler com segurança.");
-                if (++orcamento.Elementos > ElementosMaximos)
+                if (contarElementos && ++orcamento.Elementos > ElementosMaximos)
                     throw new ConversaoException(
                         $"o documento é grande demais para a versão light (mais de {ElementosMaximos:N0} elementos).");
             }
@@ -467,21 +491,44 @@ internal static class Md
     public static string Celula(string? s) =>
         (s ?? "").Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Replace("|", "\\|").Trim();
 
-    /// <summary>Escapa caracteres que o Markdown interpretaria (ex.: "2*3*4" não vira itálico).</summary>
+    /// <summary>
+    /// Escapa o que o Markdown interpretaria: "2*3*4" não vira itálico e "- item" num parágrafo
+    /// não vira lista. O "_" dentro de palavras (snake_case) fica como está, pois não forma ênfase.
+    /// </summary>
     public static string Escapar(string texto)
     {
-        if (texto.AsSpan().IndexOfAny("\\*_`[]<#") < 0)
-            return texto;
         var sb = new StringBuilder(texto.Length + 8);
         for (var i = 0; i < texto.Length; i++)
         {
             var c = texto[i];
             var inicioDeLinha = i == 0 || texto[i - 1] == '\n';
-            if (c is '\\' or '*' or '_' or '`' or '[' or ']' or '<' || (c == '#' && inicioDeLinha))
+            var dentroDePalavra = c == '_' && i > 0 && i + 1 < texto.Length
+                                  && char.IsLetterOrDigit(texto[i - 1]) && char.IsLetterOrDigit(texto[i + 1]);
+            if (c is '\\' or '*' or '`' or '[' or ']' or '<' or '|'
+                || (c == '_' && !dentroDePalavra)
+                || (inicioDeLinha && c is '#' or '>' or '-' or '+'))
                 sb.Append('\\');
+            else if (inicioDeLinha && char.IsAsciiDigit(c) && ListaNumerada(texto, i))
+            {
+                // "1. texto" no começo da linha viraria lista: escapa o ponto ("1\. texto").
+                var fim = i;
+                while (fim < texto.Length && char.IsAsciiDigit(texto[fim]))
+                    fim++;
+                sb.Append(texto, i, fim - i).Append('\\');
+                i = fim - 1;
+                continue;
+            }
             sb.Append(c);
         }
         return sb.ToString();
+    }
+
+    private static bool ListaNumerada(string texto, int inicio)
+    {
+        var i = inicio;
+        while (i < texto.Length && char.IsAsciiDigit(texto[i]))
+            i++;
+        return i < texto.Length && texto[i] is '.' or ')' && (i + 1 == texto.Length || texto[i + 1] == ' ');
     }
 
     /// <summary>Tabela GFM; a primeira linha vira o cabeçalho.</summary>
