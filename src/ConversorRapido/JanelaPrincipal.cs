@@ -292,8 +292,10 @@ internal sealed class JanelaPrincipal : Form
         progresso.Controls.Add(_barra, 0, 0);
         progresso.Controls.Add(_status, 1, 0);
 
-        _btnConverter.Font = new Font("Segoe UI Semibold", 10.5f);
-        _btnConverter.Padding = new Padding(22, 6, 22, 6);
+        // Mesma altura dos botões vizinhos (mesmo tamanho de fonte e mesma margem vertical):
+        // fonte ou margem maiores deixavam o Converter mais alto e desalinhado na linha.
+        _btnConverter.Font = new Font("Segoe UI Semibold", 10f);
+        _btnConverter.Padding = new Padding(24, 4, 24, 4);
         var acoes = Fluxo(_btnConverter, _btnAbrirPasta, _btnCopiar, _btnAbrir);
         acoes.Margin = new Padding(0, 8, 0, 0);
 
