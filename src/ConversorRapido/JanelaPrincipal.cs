@@ -23,6 +23,7 @@ internal sealed class JanelaPrincipal : Form
     private const int LimitePrevia = 200 * 1024;
     private const int ProfundidadeMaxima = 32;
     private const int AtributoTituloEscuro = 20; // DWMWA_USE_IMMERSIVE_DARK_MODE
+    private const int ArquivosMaximosPorVez = 20_000;
 
     private static readonly HashSet<string> LixoDoSistema =
         new(StringComparer.OrdinalIgnoreCase) { "desktop.ini", "thumbs.db", ".ds_store" };
@@ -31,6 +32,7 @@ internal sealed class JanelaPrincipal : Form
     private readonly HashSet<string> _naFila = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _cancelar;
     private bool _ocupado;
+    private bool _fecharAoTerminar;
     private int _lendoPastas;
     private string? _ultimoMd;
 
@@ -66,7 +68,15 @@ internal sealed class JanelaPrincipal : Form
     private readonly TextBox _txtPasta = new() { Width = 460, Margin = new Padding(0, 4, 6, 0) };
     private readonly Button _btnEscolher = Botao("Escolher…");
     private readonly ProgressBar _barra = new() { Dock = DockStyle.Fill, Height = 18, Margin = new Padding(0, 6, 12, 6) };
-    private readonly Label _status = new() { AutoSize = true, Text = "Pronto.", Margin = new Padding(0, 6, 0, 0) };
+    private readonly Label _status = new()
+    {
+        AutoSize = false,
+        AutoEllipsis = true,
+        Dock = DockStyle.Fill,
+        Text = "Pronto.",
+        TextAlign = ContentAlignment.MiddleLeft,
+    };
+    private readonly ToolTip _dica = new();
     private readonly Button _btnConverter = Botao("Converter");
     private readonly Button _btnAbrirPasta = Botao("Abrir pasta dos convertidos");
     private readonly Button _btnCopiar = Botao("Copiar Markdown");
@@ -110,8 +120,10 @@ internal sealed class JanelaPrincipal : Form
     private void MontarLayout()
     {
         _titulo.Font = new Font("Segoe UI Semibold", 16f);
-        _subtitulo.Text = "Arraste arquivos ou pastas para a lista.  Formatos: "
-                          + string.Join(" ", Conversor.Extensoes.Select(e => e.TrimStart('.')).Order());
+        _subtitulo.Text = "Arraste arquivos ou pastas para a lista.  "
+                          + "Word, Excel, PowerPoint, PDF, HTML, CSV, JSON, XML, TXT e imagens (OCR).";
+        _dica.SetToolTip(_subtitulo, "Extensões: "
+                                     + string.Join(" ", Conversor.Extensoes.Select(e => e.TrimStart('.')).Order()));
         _subtitulo.Margin = new Padding(3, 0, 3, 10);
 
         _lista.Columns.Add("Arquivo", 260);
@@ -215,7 +227,8 @@ internal sealed class JanelaPrincipal : Form
     {
         if (_lista.Columns.Count < 3 || _lista.ClientSize.Width <= 0)
             return;
-        var resto = _lista.ClientSize.Width - _lista.Columns[0].Width - _lista.Columns[1].Width;
+        // Um pixel a menos que o espaço livre evita a barra de rolagem horizontal.
+        var resto = _lista.ClientSize.Width - _lista.Columns[0].Width - _lista.Columns[1].Width - 1;
         _lista.Columns[2].Width = Math.Max(160, resto);
     }
 
@@ -223,8 +236,16 @@ internal sealed class JanelaPrincipal : Form
 
     private void PreferenciaMudou(object? sender, UserPreferenceChangedEventArgs e)
     {
-        if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color && IsHandleCreated)
+        if (e.Category is not (UserPreferenceCategory.General or UserPreferenceCategory.Color) || !IsHandleCreated)
+            return;
+        try
+        {
             BeginInvoke(AplicarTema);
+        }
+        catch (InvalidOperationException)
+        {
+            // A janela fechou entre a checagem e o BeginInvoke: não há o que pintar.
+        }
     }
 
     private static bool SistemaEscuro()
@@ -342,6 +363,11 @@ internal sealed class JanelaPrincipal : Form
                 try
                 {
                     var (achados, ign) = await Task.Run(() => ListarArquivos(pastas));
+                    if (achados.Count > ArquivosMaximosPorVez)
+                    {
+                        Status($"A pasta tem {achados.Count:N0} arquivos; só os primeiros {ArquivosMaximosPorVez:N0} entraram na fila.");
+                        achados.RemoveRange(ArquivosMaximosPorVez, achados.Count - ArquivosMaximosPorVez);
+                    }
                     adicionados += Adicionar(achados);
                     ignorados += ign;
                 }
@@ -357,7 +383,8 @@ internal sealed class JanelaPrincipal : Form
                 msg += $"; {ignorados} ignorado(s) (formato ainda não suportado na versão light)";
             Status(msg + ".");
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
+                                       or NotSupportedException)
         {
             Status("Não foi possível ler: " + e.Message);
         }
@@ -594,6 +621,8 @@ internal sealed class JanelaPrincipal : Form
             _cancelar.Dispose();
             _cancelar = null;
             AtualizarBotoes();
+            if (_fecharAoTerminar)
+                BeginInvoke(Close);
         }
 
         var cancelados = pendentes.Count(l => ItemDe(l).Situacao == Situacao.Fila);
@@ -642,12 +671,16 @@ internal sealed class JanelaPrincipal : Form
 
     private string? MdSelecionado()
     {
-        if (_lista.SelectedItems.Count == 1)
+        switch (_lista.SelectedItems.Count)
         {
-            var item = ItemDe(_lista.SelectedItems[0]);
-            return item.Situacao == Situacao.Pronto ? item.Destino : null;
+            case 0:
+                return _ultimoMd;
+            case 1:
+                var item = ItemDe(_lista.SelectedItems[0]);
+                return item.Situacao == Situacao.Pronto ? item.Destino : null;
+            default:
+                return null; // várias linhas: nenhuma ação age num arquivo que o usuário não escolheu
         }
-        return _ultimoMd;
     }
 
     private static string Explorer() =>
@@ -749,7 +782,11 @@ internal sealed class JanelaPrincipal : Form
         _chkPasta.Checked = true;
     }
 
-    private void Status(string texto) => _status.Text = texto;
+    private void Status(string texto)
+    {
+        _status.Text = texto;
+        _dica.SetToolTip(_status, texto);
+    }
 
     private void AtualizarBotoes()
     {
@@ -774,16 +811,26 @@ internal sealed class JanelaPrincipal : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (_ocupado && e.CloseReason == CloseReason.UserClosing)
+        if (_ocupado)
         {
-            var resposta = MessageBox.Show(this, "A conversão ainda está em andamento. Cancelar e fechar?",
-                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (resposta == DialogResult.No)
+            if (!_fecharAoTerminar)
             {
-                e.Cancel = true;
-                return;
+                var resposta = MessageBox.Show(this, "A conversão ainda está em andamento. Cancelar e fechar?",
+                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (resposta == DialogResult.No)
+                {
+                    e.Cancel = true;
+                    return;
+                }
             }
+            // Espera os arquivos em andamento pararem (fecha sozinho no fim de ClicouConverter),
+            // para nenhum temporário ficar para trás no meio de uma gravação.
+            _fecharAoTerminar = true;
             _cancelar?.Cancel();
+            Status("Cancelando e fechando…");
+            AtualizarBotoes();
+            e.Cancel = true;
+            return;
         }
         _config.UsarPasta = _chkPasta.Checked;
         _config.PastaSaida = _txtPasta.Text.Trim();
@@ -794,6 +841,7 @@ internal sealed class JanelaPrincipal : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         SystemEvents.UserPreferenceChanged -= PreferenciaMudou;
+        _dica.Dispose();
         base.OnFormClosed(e);
     }
 }

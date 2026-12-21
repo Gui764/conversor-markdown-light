@@ -19,6 +19,7 @@ namespace ConversorRapido.Core;
 internal static class Word
 {
     private const int NivelMaximoDeTitulo = 6;
+    private static readonly string[] EsquemasDeLinkSeguros = ["http", "https", "mailto", "ftp"];
 
     private sealed record Trecho(string Texto, bool Negrito, bool Italico, string? Link);
 
@@ -29,10 +30,12 @@ internal static class Word
         private readonly Dictionary<(int, int), bool> _marcadores = new();
 
         public bool EmLista { get; set; }
+        public CancellationToken Ct { get; }
 
-        public Contexto(MainDocumentPart parte)
+        public Contexto(MainDocumentPart parte, CancellationToken ct)
         {
             _parte = parte;
+            Ct = ct;
             _estilos = (parte.StyleDefinitionsPart?.Styles?.Elements<W.Style>() ?? [])
                 .Where(s => s.StyleId?.Value is not null)
                 .GroupBy(s => s.StyleId!.Value!, StringComparer.OrdinalIgnoreCase)
@@ -45,8 +48,12 @@ internal static class Word
         public string NomeDoEstilo(string? id) =>
             id is not null && _estilos.TryGetValue(id, out var nome) ? nome : "";
 
-        public string? Link(string id) =>
-            _parte.HyperlinkRelationships.FirstOrDefault(r => r.Id == id)?.Uri.ToString();
+        /// <summary>URL do link, só para esquemas seguros (nada de javascript: ou file:).</summary>
+        public string? Link(string id)
+        {
+            var uri = _parte.HyperlinkRelationships.FirstOrDefault(r => r.Id == id)?.Uri;
+            return uri is { IsAbsoluteUri: true } && EsquemasDeLinkSeguros.Contains(uri.Scheme) ? uri.ToString() : null;
+        }
 
         public bool EhMarcador(int numId, int nivel)
         {
@@ -66,15 +73,16 @@ internal static class Word
         }
     }
 
-    public static string Converter(string caminho)
+    public static string Converter(string caminho, CancellationToken ct)
     {
+        Pacote.Validar(caminho, ct);
         using var doc = WordprocessingDocument.Open(caminho, false);
         var principal = doc.MainDocumentPart;
         var corpo = principal?.Document?.Body;
         if (principal is null || corpo is null)
             return "";
 
-        var ctx = new Contexto(principal);
+        var ctx = new Contexto(principal, ct);
         var sb = new StringBuilder();
         Blocos(sb, corpo, ctx);
         return sb.ToString();
@@ -84,6 +92,7 @@ internal static class Word
     {
         foreach (var el in pai.ChildElements)
         {
+            ctx.Ct.ThrowIfCancellationRequested();
             switch (el)
             {
                 case W.Paragraph p:
@@ -97,6 +106,7 @@ internal static class Word
                     Blocos(sb, sdt.SdtContentBlock, ctx);
                     break;
             }
+            Md.VerificarTamanho(sb);
         }
     }
 
@@ -173,11 +183,11 @@ internal static class Word
                 junto.Append(trechos[j++].Texto);
             i = j;
 
-            var texto = junto.ToString();
+            var texto = Md.Escapar(junto.ToString());
             if (formatar)
                 texto = Formatar(texto, atual.Negrito, atual.Italico);
             if (formatar && atual.Link is not null && texto.Trim().Length > 0)
-                texto = $"[{texto}]({atual.Link.Replace(" ", "%20").Replace(")", "%29")})";
+                texto = $"[{texto}]({atual.Link.Replace(" ", "%20").Replace("(", "%28").Replace(")", "%29")})";
             sb.Append(texto);
         }
         return sb.ToString();
@@ -265,34 +275,48 @@ internal static class Word
 /// <summary>Excel (.xlsx): uma seção por planilha, com tabela; datas em yyyy-MM-dd.</summary>
 internal static class Excel
 {
-    private static readonly HashSet<uint> FormatosDeDataEmbutidos = [14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47];
+    public const int ColunasMaximas = 1024;
+    public const int CelulasMaximas = 5_000_000;
+    private const int LimiteDeColunasDoExcel = 16_384;
+    private const double DiasEntre1900e1904 = 1462;
     private const double MenorDataOle = -657435.0;
     private const double MaiorDataOle = 2958465.99999999;
-    private static readonly Regex PartesSemData = new(@"""[^""]*""|\[[^\]]*\]|\\.", RegexOptions.Compiled);
+    private static readonly HashSet<uint> FormatosDeDataEmbutidos = [14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47];
+    private static readonly Regex PartesSemData = new(@"""[^""]*""|\[[^\]]*\]|\\.", RegexOptions.NonBacktracking);
 
-    public static string Converter(string caminho)
+    private sealed record Leitura(string[] Compartilhadas, bool[] EstiloEhData, bool Data1904, CancellationToken Ct)
     {
+        public int Celulas { get; set; }
+    }
+
+    public static string Converter(string caminho, CancellationToken ct)
+    {
+        Pacote.Validar(caminho, ct);
         using var doc = SpreadsheetDocument.Open(caminho, false);
         var livro = doc.WorkbookPart;
         var planilhas = livro?.Workbook?.Sheets?.Elements<S.Sheet>();
         if (livro is null || planilhas is null)
             return "";
 
-        var compartilhadas = livro.SharedStringTablePart?.SharedStringTable?
-            .Elements<S.SharedStringItem>().Select(TextoDoItem).ToArray() ?? [];
-        var estiloEhData = EstilosDeData(livro);
+        var leitura = new Leitura(
+            livro.SharedStringTablePart?.SharedStringTable?.Elements<S.SharedStringItem>().Select(TextoDoItem).ToArray() ?? [],
+            EstilosDeData(livro),
+            livro.Workbook?.WorkbookProperties?.Date1904?.Value == true,
+            ct);
 
         var sb = new StringBuilder();
         foreach (var planilha in planilhas)
         {
             if (planilha.Id?.Value is not string id || livro.GetPartById(id) is not WorksheetPart parte)
                 continue;
-            sb.Append("## ").Append(planilha.Name?.Value ?? "Planilha").Append("\n\n");
-            var linhas = LerLinhas(parte, compartilhadas, estiloEhData);
+            sb.Append("## ").Append(Md.Escapar(planilha.Name?.Value ?? "Planilha")).Append("\n\n");
+            var (linhas, cortou) = LerLinhas(parte, leitura);
             if (linhas.Count == 0)
                 sb.Append("*(planilha vazia)*\n\n");
             else
                 Md.Tabela(sb, linhas);
+            if (cortou)
+                sb.Append($"*(colunas depois da {ColunasMaximas}ª foram omitidas)*\n\n");
         }
         return sb.ToString();
     }
@@ -326,12 +350,13 @@ internal static class Excel
         return limpo != "general" && limpo.IndexOfAny(['d', 'y', 'h', 's']) >= 0;
     }
 
-    private static List<IReadOnlyList<string>> LerLinhas(WorksheetPart parte, string[] compartilhadas, bool[] datas)
+    private static (List<IReadOnlyList<string>> Linhas, bool Cortou) LerLinhas(WorksheetPart parte, Leitura leitura)
     {
         var linhas = new List<IReadOnlyList<string>>();
+        var cortou = false;
         using var leitor = OpenXmlReader.Create(parte);
         if (!leitor.Read())
-            return linhas;
+            return (linhas, cortou);
         while (!leitor.EOF)
         {
             if (leitor.ElementType != typeof(S.Row) || !leitor.IsStartElement)
@@ -340,30 +365,45 @@ internal static class Excel
                     break;
                 continue;
             }
+            leitura.Ct.ThrowIfCancellationRequested();
             // LoadCurrentElement já avança o leitor para o próximo elemento.
             if (leitor.LoadCurrentElement() is not S.Row linha)
                 continue;
 
-            var valores = new List<string>();
+            // Células podem vir fora de ordem ou com buracos: posiciona cada uma pela referência.
+            var porColuna = new SortedDictionary<int, string>();
+            var proxima = 0;
             foreach (var celula in linha.Elements<S.Cell>())
             {
-                if (celula.CellReference?.Value is string referencia)
+                var coluna = celula.CellReference?.Value is string referencia ? IndiceDaColuna(referencia) : proxima;
+                proxima = coluna + 1;
+                if (coluna >= ColunasMaximas)
                 {
-                    var coluna = IndiceDaColuna(referencia);
-                    while (valores.Count < coluna)
-                        valores.Add("");
+                    cortou = true;
+                    continue;
                 }
-                valores.Add(Valor(celula, compartilhadas, datas));
+                var valor = Valor(celula, leitura);
+                if (valor.Length > 0)
+                    porColuna[coluna] = valor;
             }
-            while (valores.Count > 0 && valores[^1].Length == 0)
-                valores.RemoveAt(valores.Count - 1);
-            if (valores.Count > 0)
-                linhas.Add(valores);
+            if (porColuna.Count == 0)
+                continue;
+
+            var largura = porColuna.Keys.Max() + 1;
+            leitura.Celulas += largura;
+            if (leitura.Celulas > CelulasMaximas)
+                throw new ConversaoException(
+                    $"a planilha é grande demais para a versão light (mais de {CelulasMaximas:N0} células).");
+            var valores = new string[largura];
+            Array.Fill(valores, "");
+            foreach (var (coluna, valor) in porColuna)
+                valores[coluna] = valor;
+            linhas.Add(valores);
         }
-        return linhas;
+        return (linhas, cortou);
     }
 
-    /// <summary>"A1" → 0, "Z9" → 25, "AA3" → 26.</summary>
+    /// <summary>"A1" → 0, "Z9" → 25, "AA3" → 26; referências absurdas param na última coluna do Excel.</summary>
     internal static int IndiceDaColuna(string referencia)
     {
         var indice = 0;
@@ -372,19 +412,21 @@ internal static class Excel
             if (!char.IsAsciiLetter(c))
                 break;
             indice = indice * 26 + (char.ToUpperInvariant(c) - 'A' + 1);
-            if (indice > 16_384)
-                break; // limite de colunas do Excel; evita referências absurdas
+            if (indice > LimiteDeColunasDoExcel)
+                break;
         }
-        return Math.Max(0, Math.Min(indice, 16_384) - 1);
+        return Math.Max(0, Math.Min(indice, LimiteDeColunasDoExcel) - 1);
     }
 
-    private static string Valor(S.Cell celula, string[] compartilhadas, bool[] datas)
+    private static string Valor(S.Cell celula, Leitura leitura)
     {
         var bruto = celula.CellValue?.Text;
         var tipo = celula.DataType?.Value;
 
         if (tipo == S.CellValues.SharedString)
-            return int.TryParse(bruto, out var i) && i >= 0 && i < compartilhadas.Length ? compartilhadas[i] : "";
+            return int.TryParse(bruto, out var i) && i >= 0 && i < leitura.Compartilhadas.Length
+                ? leitura.Compartilhadas[i]
+                : "";
         if (tipo == S.CellValues.InlineString)
             return celula.InlineString?.InnerText ?? "";
         if (tipo == S.CellValues.Boolean)
@@ -395,14 +437,19 @@ internal static class Excel
             return bruto ?? "";
 
         var estilo = celula.StyleIndex?.Value ?? 0;
-        if (estilo < datas.Length && datas[estilo] && numero is >= MenorDataOle and <= MaiorDataOle)
+        if (estilo < leitura.EstiloEhData.Length && leitura.EstiloEhData[estilo])
         {
-            var data = DateTime.FromOADate(numero);
             if (numero is >= 0 and < 1)
-                return data.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
-            return data.TimeOfDay == TimeSpan.Zero
-                ? data.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
-                : data.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                return DateTime.FromOADate(numero).ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            // Planilhas antigas do Mac contam os dias a partir de 1904.
+            var dias = leitura.Data1904 ? numero + DiasEntre1900e1904 : numero;
+            if (dias is >= MenorDataOle and <= MaiorDataOle)
+            {
+                var data = DateTime.FromOADate(dias);
+                return data.TimeOfDay == TimeSpan.Zero
+                    ? data.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                    : data.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            }
         }
         return numero.ToString("G15", CultureInfo.InvariantCulture);
     }
@@ -411,8 +458,9 @@ internal static class Excel
 /// <summary>PowerPoint (.pptx): um bloco por slide, com título, textos, tabelas e notas.</summary>
 internal static class PowerPoint
 {
-    public static string Converter(string caminho)
+    public static string Converter(string caminho, CancellationToken ct)
     {
+        Pacote.Validar(caminho, ct);
         using var doc = PresentationDocument.Open(caminho, false);
         var apresentacao = doc.PresentationPart;
         var slides = apresentacao?.Presentation?.SlideIdList?.Elements<P.SlideId>();
@@ -423,6 +471,7 @@ internal static class PowerPoint
         var numero = 0;
         foreach (var slide in slides)
         {
+            ct.ThrowIfCancellationRequested();
             numero++;
             if (slide.RelationshipId?.Value is not string rel || apresentacao.GetPartById(rel) is not SlidePart parte)
                 continue;
@@ -437,6 +486,7 @@ internal static class PowerPoint
                 .ToList();
             if (notas.Count > 0)
                 sb.Append("### Notas:\n").AppendJoin("\n", notas).Append("\n\n");
+            Md.VerificarTamanho(sb);
         }
         return sb.ToString();
     }
@@ -469,9 +519,10 @@ internal static class PowerPoint
                 case P.Picture imagem:
                     var descricao = imagem.NonVisualPictureProperties?.NonVisualDrawingProperties?.Description?.Value;
                     if (!string.IsNullOrWhiteSpace(descricao))
-                        sb.Append("*[imagem: ").Append(descricao.Replace('\n', ' ').Trim()).Append("]*\n\n");
+                        sb.Append("*[imagem: ").Append(Md.Escapar(descricao.Replace('\n', ' ').Trim())).Append("]*\n\n");
                     break;
                 case P.GroupShape grupo:
+                    // A profundidade de grupos já foi limitada por Pacote.Validar.
                     Formas(sb, grupo);
                     break;
             }
@@ -493,13 +544,13 @@ internal static class PowerPoint
             : string.Join("\n", forma.TextBody.Elements<A.Paragraph>().Select(TextoDoParagrafo).Where(t => t.Length > 0));
 
     private static string TextoDoParagrafo(A.Paragraph p) =>
-        string.Concat(p.Descendants<A.Text>().Select(t => t.Text)).Trim();
+        Md.Escapar(string.Concat(p.Descendants<A.Text>().Select(t => t.Text)).Trim());
 }
 
 /// <summary>PDF: texto de cada página na ordem de leitura. PDFs só de imagem ainda não têm OCR.</summary>
 internal static class Pdf
 {
-    public static string Converter(string caminho)
+    public static string Converter(string caminho, CancellationToken ct)
     {
         try
         {
@@ -507,9 +558,11 @@ internal static class Pdf
             var sb = new StringBuilder();
             foreach (var pagina in pdf.GetPages())
             {
+                ct.ThrowIfCancellationRequested();
                 var texto = ContentOrderTextExtractor.GetText(pagina);
                 if (!string.IsNullOrWhiteSpace(texto))
                     sb.Append(texto.Trim()).Append("\n\n");
+                Md.VerificarTamanho(sb);
             }
             if (sb.Length == 0)
                 throw new ConversaoException(
@@ -524,39 +577,67 @@ internal static class Pdf
 }
 
 /// <summary>HTML: remove scripts e estilos e converte o resto com ReverseMarkdown.</summary>
-internal static class Html
+internal static partial class Html
 {
-    private static readonly Regex SemConteudo = new(
-        @"<(script|style|noscript|template)\b[^>]*>.*?</\1\s*>",
-        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled,
-        TimeSpan.FromSeconds(5));
+    /// <summary>Aninhamento máximo de tags: acima disso o conversor fica quadrático ou estoura a pilha.</summary>
+    public const int ProfundidadeMaxima = 500;
 
-    public static string Converter(string caminho)
+    // NonBacktracking: tempo linear garantido, mesmo com milhares de <script> sem fechar.
+    // Um <script> sem fechamento vai até o fim do arquivo, como no navegador.
+    private static readonly Regex SemConteudo = new(
+        @"<(script|style|noscript|template)\b[^>]*>.*?(</(script|style|noscript|template)\s*>|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.NonBacktracking);
+
+    private static readonly Regex Tag = new(@"<(/?)([a-zA-Z][a-zA-Z0-9-]*)[^>]*>", RegexOptions.NonBacktracking);
+
+    // Elementos sem fechamento obrigatório não contam como aninhamento.
+    private static readonly HashSet<string> SemFechamento = new(StringComparer.OrdinalIgnoreCase)
     {
-        var html = Arquivos.LerTexto(caminho);
-        try
-        {
-            html = SemConteudo.Replace(html, "");
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            // HTML patológico (muitas tags abertas sem fechar): converte sem a limpeza.
-        }
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
+        "p", "li", "dt", "dd", "td", "th", "tr", "option", "!doctype",
+    };
+
+    public static string Converter(string caminho, CancellationToken ct)
+    {
+        var html = SemConteudo.Replace(Arquivos.LerTexto(caminho), "");
+        ct.ThrowIfCancellationRequested();
+        if (Profundidade(html) > ProfundidadeMaxima)
+            throw new ConversaoException("a estrutura do HTML é profunda demais para converter com segurança.");
+
         var config = new ReverseMarkdown.Config { GithubFlavored = true };
         config.Tags.Unknown = ReverseMarkdown.Config.UnknownTagsOption.Bypass;
         config.Formatting.RemoveComments = true;
         config.Links.SmartHref = true;
         return new ReverseMarkdown.Converter(config).Convert(html);
     }
+
+    /// <summary>Maior aninhamento de tags abertas (aproximado, tolerante a HTML malformado).</summary>
+    internal static int Profundidade(string html)
+    {
+        int atual = 0, maior = 0;
+        foreach (Match m in Tag.Matches(html))
+        {
+            var nome = m.Groups[2].Value;
+            if (SemFechamento.Contains(nome) || m.Value.EndsWith("/>", StringComparison.Ordinal))
+                continue;
+            if (m.Groups[1].Length > 0)
+                atual = Math.Max(0, atual - 1);
+            else
+                maior = Math.Max(maior, ++atual);
+        }
+        return maior;
+    }
 }
 
 /// <summary>CSV: detecta ; , ou tab e monta uma tabela.</summary>
 internal static class Csv
 {
-    public static string Converter(string caminho)
+    private const int ChecarCancelamentoACada = 1 << 16;
+
+    public static string Converter(string caminho, CancellationToken ct)
     {
         var texto = Arquivos.LerTexto(caminho);
-        var linhas = Ler(texto, DetectarSeparador(texto));
+        var linhas = Ler(texto, DetectarSeparador(texto), ct);
         var sb = new StringBuilder();
         Md.Tabela(sb, linhas);
         return sb.ToString();
@@ -585,7 +666,7 @@ internal static class Csv
     }
 
     /// <summary>Leitura RFC 4180: aspas duplas escapam separadores, quebras e aspas ("").</summary>
-    internal static List<IReadOnlyList<string>> Ler(string texto, char separador)
+    internal static List<IReadOnlyList<string>> Ler(string texto, char separador, CancellationToken ct = default)
     {
         var linhas = new List<IReadOnlyList<string>>();
         var linha = new List<string>();
@@ -608,6 +689,8 @@ internal static class Csv
 
         for (var i = 0; i < texto.Length; i++)
         {
+            if (i % ChecarCancelamentoACada == 0)
+                ct.ThrowIfCancellationRequested();
             var c = texto[i];
             if (aspas)
             {
@@ -645,16 +728,17 @@ internal static class Texto
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, // só para exibir no .md, nunca em HTML
     };
 
-    public static string Converter(string caminho) => Arquivos.LerTexto(caminho);
+    public static string Converter(string caminho, CancellationToken ct) => Arquivos.LerTexto(caminho);
 
     public static string ConverterCodigo(string caminho, string linguagem) =>
         Md.BlocoDeCodigo(Arquivos.LerTexto(caminho), linguagem);
 
-    public static string ConverterJson(string caminho)
+    public static string ConverterJson(string caminho, CancellationToken ct)
     {
         var texto = Arquivos.LerTexto(caminho);
         try
         {
+            // MaxDepth padrão (64) recusa aninhamentos absurdos; aí o JSON aparece como está.
             using var doc = JsonDocument.Parse(texto, new JsonDocumentOptions
             {
                 AllowTrailingCommas = true,

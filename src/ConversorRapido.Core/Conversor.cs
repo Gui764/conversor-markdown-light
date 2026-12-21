@@ -1,5 +1,7 @@
+using System.IO.Compression;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml;
 
 namespace ConversorRapido.Core;
 
@@ -17,14 +19,22 @@ public sealed class ConversaoException : Exception
 }
 
 /// <summary>Ponto de entrada da conversão para Markdown.</summary>
-public static class Conversor
+public static partial class Conversor
 {
     public const long Megabyte = 1024L * 1024;
+
+    /// <summary>Tamanho máximo do arquivo de entrada (binários: Office, PDF, imagens).</summary>
     public const long LimiteArquivo = 300 * Megabyte;
+
+    /// <summary>Tamanho máximo para formatos de texto, que viram várias cópias na memória.</summary>
+    public const long LimiteTexto = 50 * Megabyte;
+
+    /// <summary>Tamanho máximo do Markdown gerado, em caracteres (protege contra "bombas" de saída).</summary>
+    public const int LimiteSaida = 100_000_000;
 
     private delegate Task<string> Funcao(string caminho, CancellationToken ct);
 
-    private static Funcao Sincrono(Func<string, string> f) => (c, _) => Task.FromResult(f(c));
+    private static Funcao Sincrono(Func<string, CancellationToken, string> f) => (c, ct) => Task.FromResult(f(c, ct));
 
     private static readonly Dictionary<string, Funcao> Tabela = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -36,7 +46,7 @@ public static class Conversor
         [".htm"] = Sincrono(Html.Converter),
         [".csv"] = Sincrono(Csv.Converter),
         [".json"] = Sincrono(Texto.ConverterJson),
-        [".xml"] = Sincrono(c => Texto.ConverterCodigo(c, "xml")),
+        [".xml"] = Sincrono((c, _) => Texto.ConverterCodigo(c, "xml")),
         [".txt"] = Sincrono(Texto.Converter),
         [".log"] = Sincrono(Texto.Converter),
         [".png"] = Ocr.ConverterAsync,
@@ -48,30 +58,50 @@ public static class Conversor
         [".tiff"] = Ocr.ConverterAsync,
     };
 
+    private static readonly HashSet<string> FormatosDeTexto =
+        new(StringComparer.OrdinalIgnoreCase) { ".html", ".htm", ".csv", ".json", ".xml", ".txt", ".log" };
+
     /// <summary>Extensões aceitas pela versão light (com o ponto, em minúsculas).</summary>
     public static IReadOnlyCollection<string> Extensoes => Tabela.Keys;
 
     public static bool Suportado(string caminho) => Tabela.ContainsKey(Path.GetExtension(caminho));
 
     /// <summary>Converte o arquivo e devolve o Markdown, sem gravar nada.</summary>
-    /// <exception cref="ConversaoException">Arquivo ausente, grande demais, não suportado ou ilegível.</exception>
+    /// <exception cref="ConversaoException">Arquivo ausente, grande demais, não suportado, ilegível ou sem texto.</exception>
+    /// <exception cref="OperationCanceledException">O <paramref name="ct"/> foi cancelado.</exception>
     public static async Task<string> ParaMarkdownAsync(string caminho, CancellationToken ct = default)
     {
         var info = new FileInfo(caminho);
         if (!info.Exists)
-            throw new ConversaoException("o arquivo não existe mais.");
+            throw new ConversaoException(Directory.Exists(caminho)
+                ? "isto é uma pasta, não um arquivo."
+                : "o arquivo não existe mais.");
+        if (!Tabela.TryGetValue(info.Extension, out var funcao))
+            throw new ConversaoException(info.Extension.Length <= 1
+                ? "arquivos sem extensão não são suportados."
+                : $"o formato {info.Extension} ainda não é suportado na versão light.");
         if (info.Length > LimiteArquivo)
             throw new ConversaoException($"o arquivo passa do limite de {LimiteArquivo / Megabyte} MB.");
-        if (!Tabela.TryGetValue(info.Extension, out var funcao))
-            throw new ConversaoException($"o formato {info.Extension} ainda não é suportado na versão light.");
+        if (FormatosDeTexto.Contains(info.Extension) && info.Length > LimiteTexto)
+            throw new ConversaoException($"arquivos de texto passam do limite de {LimiteTexto / Megabyte} MB.");
+        ct.ThrowIfCancellationRequested();
 
+        string md;
         try
         {
-            return Normalizar(await funcao(info.FullName, ct).ConfigureAwait(false));
+            md = Normalizar(await funcao(info.FullName, ct).ConfigureAwait(false));
         }
         catch (Exception e) when (e is ConversaoException or OperationCanceledException)
         {
             throw;
+        }
+        catch (InsufficientExecutionStackException e)
+        {
+            throw new ConversaoException("a estrutura do arquivo é profunda demais para ler com segurança.", e);
+        }
+        catch (OutOfMemoryException e)
+        {
+            throw new ConversaoException("faltou memória: o arquivo é grande demais para a versão light.", e);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -84,12 +114,19 @@ public static class Conversor
             throw new ConversaoException(
                 $"o arquivo parece corrompido ou num formato inesperado ({e.GetType().Name}).", e);
         }
+
+        if (md.Length == 0)
+            throw new ConversaoException("não há texto para converter (o arquivo está vazio ou só tem imagens).");
+        if (md.Length > LimiteSaida)
+            throw Md.SaidaGrandeDemais();
+        return md;
     }
 
     /// <summary>
     /// Converte e grava o .md ao lado do original (ou em <paramref name="pastaSaida"/>),
     /// sem nunca sobrescrever um arquivo existente.
     /// </summary>
+    /// <exception cref="OperationCanceledException">O <paramref name="ct"/> foi cancelado.</exception>
     public static async Task<Resultado> ConverterAsync(
         string caminho, string? pastaSaida, CancellationToken ct = default)
     {
@@ -100,8 +137,7 @@ public static class Conversor
             var pasta = string.IsNullOrWhiteSpace(pastaSaida)
                 ? Path.GetDirectoryName(Path.GetFullPath(caminho)) ?? "."
                 : pastaSaida;
-            Directory.CreateDirectory(pasta);
-            var destino = Arquivos.GravarSemSobrescrever(caminho, pasta, md);
+            var destino = GravarSemSobrescrever(Path.GetFileNameWithoutExtension(caminho), pasta, md, ".md");
             return new Resultado(caminho, destino, null);
         }
         catch (ConversaoException e)
@@ -110,19 +146,36 @@ public static class Conversor
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            return new Resultado(caminho, null, "não foi possível gravar o .md: " + e.Message);
+            return new Resultado(caminho, null, "não foi possível gravar: " + e.Message);
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException)
+        {
+            return new Resultado(caminho, null, "caminho inválido: " + e.Message);
         }
     }
 
-    private static readonly Regex MuitasLinhasVazias = new(@"\n{3,}", RegexOptions.Compiled);
-    private static readonly Regex EspacoNoFimDaLinha = new(@"[ \t]+\n", RegexOptions.Compiled);
+    /// <summary>
+    /// Grava <paramref name="conteudo"/> em "nome.ext", "nome (2).ext"… dentro de <paramref name="pasta"/>
+    /// (criada se preciso), sem sobrescrever. Devolve o caminho gravado.
+    /// </summary>
+    public static string GravarSemSobrescrever(string nome, string pasta, string conteudo, string extensao)
+    {
+        Directory.CreateDirectory(pasta);
+        return Arquivos.GravarSemSobrescrever(nome, pasta, conteudo, extensao);
+    }
+
+    [GeneratedRegex(@"\n{3,}")]
+    private static partial Regex MuitasLinhasVazias();
+
+    [GeneratedRegex(@"[ \t]+\n")]
+    private static partial Regex EspacoNoFimDaLinha();
 
     /// <summary>Quebras de linha \n, sem espaços sobrando e no máximo uma linha vazia seguida.</summary>
     internal static string Normalizar(string md)
     {
         var s = md.Replace("\r\n", "\n").Replace('\r', '\n');
-        s = EspacoNoFimDaLinha.Replace(s, "\n");
-        s = MuitasLinhasVazias.Replace(s, "\n\n").Trim('\n');
+        s = EspacoNoFimDaLinha().Replace(s, "\n");
+        s = MuitasLinhasVazias().Replace(s, "\n\n").Trim('\n');
         return s.Length == 0 ? "" : s + "\n";
     }
 }
@@ -132,23 +185,23 @@ internal static class Arquivos
 {
     private const int TentativasDeNome = 10_000;
     private const int AmostraBinario = 8192;
+    private const int AmostraUtf16 = 4096;
 
     static Arquivos() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
     /// <summary>
-    /// Grava num temporário e renomeia para "nome.md", "nome (2).md"… sem sobrescrever.
+    /// Grava num temporário de nome curto e renomeia sem sobrescrever.
     /// O temporário nunca fica para trás, mesmo se a gravação falhar.
     /// </summary>
-    public static string GravarSemSobrescrever(string origem, string pasta, string conteudo)
+    public static string GravarSemSobrescrever(string nome, string pasta, string conteudo, string extensao)
     {
-        var nome = Path.GetFileNameWithoutExtension(origem);
-        var tmp = Path.Combine(pasta, $".{nome}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+        var tmp = Path.Combine(pasta, $".{Guid.NewGuid():N}.tmp");
         try
         {
             File.WriteAllText(tmp, conteudo, new UTF8Encoding(false));
             for (var n = 1; n <= TentativasDeNome; n++)
             {
-                var destino = Path.Combine(pasta, n == 1 ? $"{nome}.md" : $"{nome} ({n}).md");
+                var destino = Path.Combine(pasta, n == 1 ? $"{nome}{extensao}" : $"{nome} ({n}){extensao}");
                 if (File.Exists(destino))
                     continue;
                 try
@@ -161,7 +214,7 @@ internal static class Arquivos
                     // Outro processo criou o mesmo nome entre a checagem e o Move: tenta o próximo.
                 }
             }
-            throw new IOException("não há nome livre para o arquivo .md.");
+            throw new IOException("não há nome livre para o arquivo.");
         }
         finally
         {
@@ -176,18 +229,21 @@ internal static class Arquivos
         }
     }
 
-    /// <summary>Lê texto em UTF-8 (com ou sem BOM), UTF-16 com BOM ou, se falhar, Windows-1252.</summary>
+    /// <summary>Lê texto em UTF-8 (com ou sem BOM), UTF-16 (com ou sem BOM) ou, se falhar, Windows-1252.</summary>
     /// <exception cref="ConversaoException">O conteúdo não parece texto.</exception>
     public static string LerTexto(string caminho)
     {
         var bytes = File.ReadAllBytes(caminho);
+        var span = bytes.AsSpan();
         string texto;
-        if (bytes.AsSpan().StartsWith(new byte[] { 0xEF, 0xBB, 0xBF }))
+        if (span.StartsWith(new byte[] { 0xEF, 0xBB, 0xBF }))
             texto = Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
-        else if (bytes.AsSpan().StartsWith(new byte[] { 0xFF, 0xFE }))
+        else if (span.StartsWith(new byte[] { 0xFF, 0xFE }))
             texto = Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
-        else if (bytes.AsSpan().StartsWith(new byte[] { 0xFE, 0xFF }))
+        else if (span.StartsWith(new byte[] { 0xFE, 0xFF }))
             texto = Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        else if (Utf16SemBom(span) is { } utf16)
+            texto = utf16.GetString(bytes);
         else
         {
             try
@@ -203,6 +259,29 @@ internal static class Arquivos
         if (PareceBinario(texto))
             throw new ConversaoException("o conteúdo não é texto (parece um arquivo binário renomeado).");
         return texto;
+    }
+
+    /// <summary>
+    /// UTF-16 sem BOM (comum em exportações do Windows): texto latino tem um byte zero a cada dois.
+    /// Devolve a codificação provável ou null.
+    /// </summary>
+    internal static Encoding? Utf16SemBom(ReadOnlySpan<byte> bytes)
+    {
+        var amostra = bytes[..(Math.Min(bytes.Length, AmostraUtf16) & ~1)];
+        if (amostra.Length < 4)
+            return null;
+        int zerosPares = 0, zerosImpares = 0;
+        for (var i = 0; i < amostra.Length; i += 2)
+        {
+            if (amostra[i] == 0) zerosPares++;
+            if (amostra[i + 1] == 0) zerosImpares++;
+        }
+        var metade = amostra.Length / 2;
+        if (zerosImpares > metade * 0.3 && zerosPares < metade * 0.05)
+            return Encoding.Unicode;
+        if (zerosPares > metade * 0.3 && zerosImpares < metade * 0.05)
+            return Encoding.BigEndianUnicode;
+        return null;
     }
 
     /// <summary>Verdadeiro se houver NUL ou mais de 10% de caracteres de controle no começo.</summary>
@@ -221,11 +300,189 @@ internal static class Arquivos
     }
 }
 
+/// <summary>
+/// Checagem de pacotes do Office (docx/xlsx/pptx) antes de abrir com o Open XML SDK:
+/// senha/formato antigo, "zip bomb" e XML aninhado fundo demais (que derrubaria o processo
+/// com StackOverflow, impossível de capturar).
+/// </summary>
+internal static class Pacote
+{
+    /// <summary>
+    /// Soma máxima das partes XML descompactadas. Imagens e outros anexos não contam:
+    /// o SDK nem as carrega, e um docx legítimo pode ter centenas de MB de fotos.
+    /// </summary>
+    public const long LimiteDescompactado = 200 * Conversor.Megabyte;
+    public const int ProfundidadeMaxima = 256;
+
+    /// <summary>
+    /// Elementos XML no pacote inteiro. Um livro de mil páginas tem bem menos de 1 milhão;
+    /// acima disso o SDK, que monta tudo na memória, passaria de 1 GB.
+    /// </summary>
+    public const int ElementosMaximos = 3_000_000;
+    private const long RazaoMaxima = 1000;
+    private const long TamanhoParaChecarRazao = 10 * Conversor.Megabyte;
+    private static readonly byte[] AssinaturaOle = [0xD0, 0xCF, 0x11, 0xE0];
+
+    public static void Validar(string caminho, CancellationToken ct, long limite = LimiteDescompactado)
+    {
+        using var arquivo = File.OpenRead(caminho);
+        Span<byte> cabecalho = stackalloc byte[4];
+        if (arquivo.ReadAtLeast(cabecalho, 4, throwOnEndOfStream: false) == 4 && cabecalho.SequenceEqual(AssinaturaOle))
+            throw new ConversaoException(
+                "o arquivo está protegido por senha ou é do Office antigo (.doc/.xls/.ppt), que a versão light ainda não lê.");
+        arquivo.Position = 0;
+
+        ZipArchive zip;
+        try
+        {
+            zip = new ZipArchive(arquivo, ZipArchiveMode.Read, leaveOpen: true);
+        }
+        catch (InvalidDataException e)
+        {
+            throw new ConversaoException("o arquivo parece corrompido (não é um pacote do Office válido).", e);
+        }
+
+        using (zip)
+        {
+            var xmls = zip.Entries.Where(EhXml).ToList();
+            if (xmls.Count == 0)
+                throw new ConversaoException("o arquivo parece corrompido (pacote do Office sem conteúdo).");
+
+            long declarado = 0;
+            foreach (var entrada in xmls)
+            {
+                declarado += entrada.Length;
+                if (declarado > limite)
+                    throw Grande(limite);
+            }
+            foreach (var entrada in zip.Entries)
+            {
+                if (entrada.Length > TamanhoParaChecarRazao
+                    && entrada.Length / Math.Max(1, entrada.CompressedLength) > RazaoMaxima)
+                    throw Grande(limite);
+            }
+
+            var orcamento = new Orcamento(limite);
+            foreach (var entrada in xmls)
+            {
+                ct.ThrowIfCancellationRequested();
+                VerificarXml(entrada, orcamento, limite);
+            }
+        }
+    }
+
+    private static bool EhXml(ZipArchiveEntry e) =>
+        e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
+        || e.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase);
+
+    private static ConversaoException Grande(long limite) =>
+        new($"o conteúdo descompactado passa de {limite / Conversor.Megabyte} MB (possível \"zip bomb\").");
+
+    private static void VerificarXml(ZipArchiveEntry entrada, Orcamento orcamento, long limite)
+    {
+        var config = new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            IgnoreComments = true,
+            IgnoreWhitespace = true,
+            CloseInput = true,
+        };
+        try
+        {
+            using var leitor = XmlReader.Create(new FluxoLimitado(entrada.Open(), orcamento, limite), config);
+            while (leitor.Read())
+            {
+                if (leitor.NodeType != XmlNodeType.Element)
+                    continue;
+                if (leitor.Depth > ProfundidadeMaxima)
+                    throw new ConversaoException("a estrutura do arquivo é profunda demais para ler com segurança.");
+                if (++orcamento.Elementos > ElementosMaximos)
+                    throw new ConversaoException(
+                        $"o documento é grande demais para a versão light (mais de {ElementosMaximos:N0} elementos).");
+            }
+        }
+        catch (XmlException e)
+        {
+            throw new ConversaoException("o arquivo parece corrompido (XML interno inválido).", e);
+        }
+        catch (InvalidDataException e)
+        {
+            throw new ConversaoException("o arquivo parece corrompido (compactação inválida).", e);
+        }
+    }
+
+    private sealed class Orcamento(long restante)
+    {
+        public long Restante { get; set; } = restante;
+        public int Elementos { get; set; }
+    }
+
+    /// <summary>Conta os bytes realmente descompactados: o tamanho declarado no zip pode mentir.</summary>
+    private sealed class FluxoLimitado(Stream interno, Orcamento orcamento, long limite) : Stream
+    {
+        public override int Read(byte[] buffer, int offset, int count) => Contar(interno.Read(buffer, offset, count));
+        public override int Read(Span<byte> buffer) => Contar(interno.Read(buffer));
+
+        private int Contar(int lidos)
+        {
+            orcamento.Restante -= lidos;
+            if (orcamento.Restante < 0)
+                throw Grande(limite);
+            return lidos;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                interno.Dispose();
+            base.Dispose(disposing);
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}
+
 /// <summary>Montagem de Markdown.</summary>
 internal static class Md
 {
+    public static ConversaoException SaidaGrandeDemais() =>
+        new($"o resultado ficou grande demais (mais de {Conversor.LimiteSaida / 1_000_000} milhões de caracteres).");
+
+    /// <summary>Interrompe a montagem assim que o Markdown passa do limite, antes de esgotar a memória.</summary>
+    public static void VerificarTamanho(StringBuilder sb)
+    {
+        if (sb.Length > Conversor.LimiteSaida)
+            throw SaidaGrandeDemais();
+    }
+
     public static string Celula(string? s) =>
         (s ?? "").Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Replace("|", "\\|").Trim();
+
+    /// <summary>Escapa caracteres que o Markdown interpretaria (ex.: "2*3*4" não vira itálico).</summary>
+    public static string Escapar(string texto)
+    {
+        if (texto.AsSpan().IndexOfAny("\\*_`[]<#") < 0)
+            return texto;
+        var sb = new StringBuilder(texto.Length + 8);
+        for (var i = 0; i < texto.Length; i++)
+        {
+            var c = texto[i];
+            var inicioDeLinha = i == 0 || texto[i - 1] == '\n';
+            if (c is '\\' or '*' or '_' or '`' or '[' or ']' or '<' || (c == '#' && inicioDeLinha))
+                sb.Append('\\');
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
 
     /// <summary>Tabela GFM; a primeira linha vira o cabeçalho.</summary>
     public static void Tabela(StringBuilder sb, IReadOnlyList<IReadOnlyList<string>> linhas)
@@ -242,6 +499,7 @@ internal static class Md
             for (var i = 0; i < colunas; i++)
                 sb.Append(' ').Append(i < l.Count ? Celula(l[i]) : "").Append(" |");
             sb.Append('\n');
+            VerificarTamanho(sb);
         }
 
         Linha(linhas[0]);

@@ -385,4 +385,188 @@ public sealed class TestesConversores : IDisposable
         Assert.Equal("a\n\nb\n", Conversor.Normalizar("\r\n\na  \r\n\r\n\r\n\r\nb\n\n"));
         Assert.Equal("", Conversor.Normalizar("\n\n"));
     }
+
+    // ---------- Arquivos hostis (achados da revisão e dos testes de QA) ----------
+
+    private const string NsWord = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+    private string CriarZip(string nome, params (string Caminho, string Conteudo)[] partes)
+    {
+        var arq = Caminho(nome);
+        using var zip = System.IO.Compression.ZipFile.Open(arq, System.IO.Compression.ZipArchiveMode.Create);
+        foreach (var (caminho, conteudo) in partes)
+        {
+            using var escritor = new StreamWriter(zip.CreateEntry(caminho).Open());
+            escritor.Write(conteudo);
+        }
+        return arq;
+    }
+
+    [Fact]
+    public async Task Docx_com_aninhamento_absurdo_e_recusado_sem_derrubar_o_processo()
+    {
+        // Antes: 50.000 <w:sdt> aninhados derrubavam o processo com StackOverflow (impossível de capturar).
+        const int niveis = 5_000;
+        var corpo = new StringBuilder($"<w:document xmlns:w=\"{NsWord}\"><w:body>");
+        corpo.Insert(corpo.Length, "<w:sdt><w:sdtContent>", niveis);
+        corpo.Insert(corpo.Length, "</w:sdtContent></w:sdt>", niveis);
+        corpo.Append("</w:body></w:document>");
+        var arq = CriarZip("fundo.docx", ("word/document.xml", corpo.ToString()));
+
+        var erro = await Assert.ThrowsAsync<ConversaoException>(() => Md(arq));
+
+        Assert.Contains("profunda demais", erro.Message);
+    }
+
+    [Fact]
+    public void Zip_bomb_e_recusada_pelo_tamanho_descompactado()
+    {
+        var arq = CriarZip("bomba.docx", ("word/document.xml", $"<a>{new string(' ', 2_000_000)}</a>"));
+
+        var erro = Assert.Throws<ConversaoException>(
+            () => Pacote.Validar(arq, CancellationToken.None, limite: Conversor.Megabyte));
+
+        Assert.Contains("zip bomb", erro.Message);
+    }
+
+    [Fact]
+    public async Task Office_protegido_por_senha_tem_mensagem_propria()
+    {
+        var arq = Caminho("secreto.docx");
+        await File.WriteAllBytesAsync(arq, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0, 0, 0]);
+
+        var erro = await Assert.ThrowsAsync<ConversaoException>(() => Md(arq));
+
+        Assert.Contains("protegido por senha", erro.Message);
+    }
+
+    [Fact]
+    public async Task Word_escapa_markdown_e_descarta_links_perigosos()
+    {
+        var arq = Caminho("escape.docx");
+        using (var doc = WordprocessingDocument.Create(arq, WordprocessingDocumentType.Document))
+        {
+            var principal = doc.AddMainDocumentPart();
+            var perigoso = principal.AddHyperlinkRelationship(new Uri("javascript:alert(1)"), true);
+            principal.Document = new W.Document(new W.Body(
+                new W.Paragraph(new W.Run(new W.Text("# 2*3*4 e _x_ [a]"))),
+                new W.Paragraph(new W.Hyperlink(new W.Run(new W.Text("clique"))) { Id = perigoso.Id })));
+        }
+
+        var md = await Md(arq);
+
+        Assert.Contains(@"\# 2\*3\*4 e \_x\_ \[a\]", md);
+        Assert.Contains("clique", md);
+        Assert.DoesNotContain("javascript", md);
+    }
+
+    [Fact]
+    public async Task Excel_calendario_1904_e_celulas_fora_de_ordem()
+    {
+        var arq = Caminho("mac.xlsx");
+        using (var doc = SpreadsheetDocument.Create(arq, SpreadsheetDocumentType.Workbook))
+        {
+            var livro = doc.AddWorkbookPart();
+            livro.Workbook = new S.Workbook(new S.WorkbookProperties { Date1904 = true });
+            livro.AddNewPart<WorkbookStylesPart>().Stylesheet = new S.Stylesheet(new S.CellFormats(
+                new S.CellFormat { NumberFormatId = 0 },
+                new S.CellFormat { NumberFormatId = 14, ApplyNumberFormat = true }));
+            S.Cell Texto(string r, string v) => new(new S.InlineString(new S.Text(v))) { CellReference = r, DataType = S.CellValues.InlineString };
+            var dados = livro.AddNewPart<WorksheetPart>();
+            dados.Worksheet = new S.Worksheet(new S.SheetData(
+                new S.Row(Texto("C1", "c"), Texto("A1", "a")) { RowIndex = 1 },
+                new S.Row(new S.Cell(new S.CellValue("1")) { CellReference = "A2", StyleIndex = 1 }) { RowIndex = 2 }));
+            livro.Workbook.AppendChild(new S.Sheets(new S.Sheet { Name = "Mac", SheetId = 1, Id = livro.GetIdOfPart(dados) }));
+        }
+
+        var md = await Md(arq);
+
+        Assert.Contains("| a |  | c |", md);
+        Assert.Contains("| 1904-01-02 |", md);
+    }
+
+    [Fact]
+    public async Task Texto_utf16_sem_bom_e_lido()
+    {
+        var arq = Caminho("utf16.txt");
+        await File.WriteAllBytesAsync(arq, Encoding.Unicode.GetBytes("Relatório de ação"));
+        Assert.Equal("Relatório de ação\n", await Md(arq));
+    }
+
+    [Fact]
+    public async Task Html_com_aninhamento_absurdo_e_recusado_e_script_sem_fechar_some()
+    {
+        var fundo = Caminho("fundo.html");
+        await File.WriteAllTextAsync(fundo, string.Concat(Enumerable.Repeat("<ul><li>", Html.ProfundidadeMaxima + 10)) + "x");
+        var script = Caminho("script.html");
+        await File.WriteAllTextAsync(script, "<p>Olá</p><script>var segredo = 1;");
+
+        var erro = await Assert.ThrowsAsync<ConversaoException>(() => Md(fundo));
+        var md = await Md(script);
+
+        Assert.Contains("profunda demais", erro.Message);
+        Assert.Contains("Olá", md);
+        Assert.DoesNotContain("segredo", md);
+    }
+
+    [Fact]
+    public async Task Pacote_vazio_e_documento_sem_texto_dao_erro_claro()
+    {
+        var vazio = CriarZip("vazio.docx");
+        var semTexto = Caminho("sem-texto.docx");
+        using (var doc = WordprocessingDocument.Create(semTexto, WordprocessingDocumentType.Document))
+            doc.AddMainDocumentPart().Document = new W.Document(new W.Body(new W.Paragraph()));
+
+        var e1 = await Assert.ThrowsAsync<ConversaoException>(() => Md(vazio));
+        var e2 = await Assert.ThrowsAsync<ConversaoException>(() => Md(semTexto));
+
+        Assert.Contains("sem conteúdo", e1.Message);
+        Assert.Contains("não há texto", e2.Message);
+    }
+
+    [Fact]
+    public async Task Cancelamento_interrompe_conversao_sincrona()
+    {
+        var arq = Caminho("longo.csv");
+        await File.WriteAllTextAsync(arq, "a;b\n1;2\n");
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Conversor.ParaMarkdownAsync(arq, cts.Token));
+    }
+
+    [Fact]
+    public async Task Texto_acima_de_50_MB_e_recusado()
+    {
+        var arq = Caminho("grande.csv");
+        using (var f = File.Create(arq))
+            f.SetLength(Conversor.LimiteTexto + 1);
+
+        var r = await Conversor.ConverterAsync(arq, null);
+
+        Assert.Contains("arquivos de texto passam do limite de 50 MB", r.Erro);
+    }
+
+    [Fact]
+    public async Task Pasta_e_arquivo_sem_extensao_tem_mensagens_proprias()
+    {
+        var semExtensao = Caminho("LEIAME");
+        await File.WriteAllTextAsync(semExtensao, "oi");
+
+        var r1 = await Conversor.ConverterAsync(_pasta, null);
+        var r2 = await Conversor.ConverterAsync(semExtensao, null);
+
+        Assert.Contains("é uma pasta", r1.Erro);
+        Assert.Contains("sem extensão", r2.Erro);
+    }
+
+    [Fact]
+    public void Relatorio_tambem_nunca_e_sobrescrito()
+    {
+        var a = Conversor.GravarSemSobrescrever("relatorio", _pasta, "um", ".txt");
+        var b = Conversor.GravarSemSobrescrever("relatorio", _pasta, "dois", ".txt");
+
+        Assert.Equal(Caminho("relatorio.txt"), a);
+        Assert.Equal(Caminho("relatorio (2).txt"), b);
+        Assert.Equal("um", File.ReadAllText(a));
+    }
 }
