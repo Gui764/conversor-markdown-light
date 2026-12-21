@@ -402,23 +402,120 @@ internal static class Pacote
                     throw Grande(limite);
             }
 
+            var emFluxo = PartesLidasEmFluxo(zip, caminho, limite);
             var orcamento = new Orcamento(limite);
             foreach (var entrada in xmls)
             {
                 ct.ThrowIfCancellationRequested();
-                VerificarXml(entrada, orcamento, limite, contarElementos: !LidaEmFluxo(entrada));
+                VerificarXml(entrada, orcamento, limite,
+                    nivelDaUnidade: emFluxo.TryGetValue(entrada.FullName, out var nivel) ? nivel : null);
             }
         }
     }
 
+    private const string TipoPlanilha = "/worksheet";
+    private const string TipoStrings = "/sharedStrings";
+    private const int RelacoesMaximas = 100_000;
+
     /// <summary>
-    /// As planilhas são lidas em fluxo, mas uma linha (ou string compartilhada) por vez vira árvore na
-    /// memória. Para elas o teto vale por linha (ElementosPorLinha), não para o arquivo todo: o total
-    /// recusaria planilhas legítimas, e sem teto por linha uma única linha gigante esgota a memória.
+    /// Partes que o conversor lê em fluxo, com o nível XML da unidade que vira árvore (linha da
+    /// planilha = 2, string compartilhada = 1). Elas ficam isentas do teto total de elementos e
+    /// têm teto por unidade (ElementosPorLinha); o total recusaria planilhas legítimas.
+    /// O papel de uma parte vem dos relacionamentos (.rels), nunca do caminho no ZIP: o atacante
+    /// escolhe o caminho, e uma parte de estilos ou um documento do Word guardados em
+    /// "xl/worksheets/" seriam montados inteiros na memória. Por isso: só em .xlsx/.xlsm; só alvos
+    /// do livro com tipo planilha ou strings; e nunca um caminho que algum .rels aponte com outro tipo.
     /// </summary>
-    private static bool LidaEmFluxo(ZipArchiveEntry e) =>
-        e.FullName.StartsWith("xl/worksheets/", StringComparison.OrdinalIgnoreCase)
-        || e.FullName.Equals("xl/sharedStrings.xml", StringComparison.OrdinalIgnoreCase);
+    private static Dictionary<string, int> PartesLidasEmFluxo(ZipArchive zip, string caminho, long limite)
+    {
+        var resultado = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var extensao = Path.GetExtension(caminho);
+        if (!extensao.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+            && !extensao.Equals(".xlsm", StringComparison.OrdinalIgnoreCase))
+            return resultado;
+
+        var orcamento = new Orcamento(limite);
+        var relacoes = new List<(string Origem, string Tipo, string Alvo)>();
+        foreach (var rels in zip.Entries.Where(e => e.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase)))
+            relacoes.AddRange(LerRelacoes(rels, orcamento, limite, relacoes.Count));
+
+        var livro = relacoes.FirstOrDefault(r => r.Origem.Length == 0 && r.Tipo.EndsWith("/officeDocument", StringComparison.Ordinal)).Alvo;
+        if (livro is null)
+            return resultado;
+        foreach (var (origem, tipo, alvo) in relacoes)
+        {
+            if (!origem.Equals(livro, StringComparison.OrdinalIgnoreCase) || alvo.Equals(livro, StringComparison.OrdinalIgnoreCase))
+                continue;
+            int? nivel = tipo.EndsWith(TipoPlanilha, StringComparison.Ordinal) ? 2
+                : tipo.EndsWith(TipoStrings, StringComparison.Ordinal) ? 1
+                : null;
+            if (nivel is { } n)
+                resultado[alvo] = resultado.TryGetValue(alvo, out var anterior) ? Math.Min(anterior, n) : n;
+        }
+        // Qualquer outro papel para o mesmo caminho (estilos, documento, etc.) cancela a isenção.
+        foreach (var (_, tipo, alvo) in relacoes)
+        {
+            if (!tipo.EndsWith(TipoPlanilha, StringComparison.Ordinal) && !tipo.EndsWith(TipoStrings, StringComparison.Ordinal))
+                resultado.Remove(alvo);
+        }
+        return resultado;
+    }
+
+    /// <summary>Lê um .rels: (parte de origem, tipo, alvo resolvido como caminho do ZIP).</summary>
+    private static List<(string Origem, string Tipo, string Alvo)> LerRelacoes(
+        ZipArchiveEntry rels, Orcamento orcamento, long limite, int jaLidas)
+    {
+        // "xl/_rels/workbook.xml.rels" descreve "xl/workbook.xml"; "_rels/.rels" descreve o pacote ("").
+        var nome = rels.FullName;
+        var pastaRels = nome.LastIndexOf("_rels/", StringComparison.OrdinalIgnoreCase);
+        var pastaDaOrigem = pastaRels < 0 ? "" : nome[..pastaRels];
+        var origem = pastaDaOrigem + Path.GetFileNameWithoutExtension(nome);
+        var lista = new List<(string, string, string)>();
+        var config = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, CloseInput = true };
+        try
+        {
+            using var leitor = XmlReader.Create(new FluxoLimitado(rels.Open(), orcamento, limite), config);
+            while (leitor.Read())
+            {
+                if (leitor.NodeType != XmlNodeType.Element || leitor.LocalName != "Relationship")
+                    continue;
+                if (jaLidas + lista.Count >= RelacoesMaximas)
+                    throw new ConversaoException("o arquivo parece adulterado (relacionamentos demais).");
+                if (string.Equals(leitor.GetAttribute("TargetMode"), "External", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var tipo = leitor.GetAttribute("Type");
+                var alvo = leitor.GetAttribute("Target");
+                if (tipo is not null && alvo is not null)
+                    lista.Add((origem, tipo, ResolverAlvo(pastaDaOrigem, alvo)));
+            }
+        }
+        catch (XmlException e)
+        {
+            throw new ConversaoException("o arquivo parece corrompido (XML interno inválido).", e);
+        }
+        return lista;
+    }
+
+    /// <summary>Resolve o Target de um relacionamento (relativo ou "/absoluto", com "..") num caminho do ZIP.</summary>
+    internal static string ResolverAlvo(string pastaDaOrigem, string alvo)
+    {
+        alvo = Uri.UnescapeDataString(alvo.Replace('\\', '/'));
+        var partes = new List<string>();
+        var completo = alvo.StartsWith('/') ? alvo : pastaDaOrigem + alvo;
+        foreach (var p in completo.Split('/'))
+        {
+            if (p.Length == 0 || p == ".")
+                continue;
+            if (p == "..")
+            {
+                if (partes.Count > 0)
+                    partes.RemoveAt(partes.Count - 1);
+                continue;
+            }
+            partes.Add(p);
+        }
+        return string.Join('/', partes);
+    }
 
     private static bool EhXml(ZipArchiveEntry e) =>
         e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
@@ -427,7 +524,11 @@ internal static class Pacote
     private static ConversaoException Grande(long limite) =>
         new($"o conteúdo descompactado passa de {limite / Conversor.Megabyte} MB (possível \"zip bomb\").");
 
-    private static void VerificarXml(ZipArchiveEntry entrada, Orcamento orcamento, long limite, bool contarElementos)
+    /// <param name="nivelDaUnidade">
+    /// null: parte montada inteira na memória (teto total de elementos). Com valor: parte lida em
+    /// fluxo; um elemento nesse nível (ou acima) começa uma unidade nova, com teto próprio.
+    /// </param>
+    private static void VerificarXml(ZipArchiveEntry entrada, Orcamento orcamento, long limite, int? nivelDaUnidade)
     {
         var config = new XmlReaderSettings
         {
@@ -441,16 +542,13 @@ internal static class Pacote
         {
             using var leitor = XmlReader.Create(new FluxoLimitado(entrada.Open(), orcamento, limite), config);
             long naLinha = 0, emFluxo = 0;
-            // Nível da unidade que vira árvore: <row> é Depth 2 na planilha; <si> é Depth 1 nas
-            // strings (lá os filhos <r>/<t> já estão em Depth 2 e não podem zerar o contador).
-            var nivelDaUnidade = entrada.FullName.Equals("xl/sharedStrings.xml", StringComparison.OrdinalIgnoreCase) ? 1 : 2;
             while (leitor.Read())
             {
                 if (leitor.NodeType != XmlNodeType.Element)
                     continue;
                 if (leitor.Depth > ProfundidadeMaxima)
                     throw new ConversaoException("a estrutura do arquivo é profunda demais para ler com segurança.");
-                if (contarElementos)
+                if (nivelDaUnidade is null)
                 {
                     if (++orcamento.Elementos > ElementosMaximos)
                         throw new ConversaoException(

@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.IO.Compression;
 using System.Text;
 using ConversorRapido.Core;
 using DocumentFormat.OpenXml;
@@ -734,6 +735,63 @@ public sealed class TestesConversores : IDisposable
 
         Assert.Contains("mais de 100.000 elementos", erro.Message);
     }
+
+    /// <summary>Pacote montado à mão: o caminho de cada parte é escolhido pelo "atacante".</summary>
+    private static void CriarPacote(string arq, Dictionary<string, string> textos, (string Caminho, string Abre, string Item, string Fecha) parteGrande)
+    {
+        using var zip = ZipFile.Open(arq, ZipArchiveMode.Create);
+        foreach (var (nome, texto) in textos)
+        {
+            using var w = new StreamWriter(zip.CreateEntry(nome).Open());
+            w.Write(texto);
+        }
+        using var g = new StreamWriter(zip.CreateEntry(parteGrande.Caminho).Open());
+        g.Write(parteGrande.Abre);
+        for (var i = 0; i <= Pacote.ElementosMaximos; i++)
+            g.Write(parteGrande.Item);
+        g.Write(parteGrande.Fecha);
+    }
+
+    private const string Rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    [Fact]
+    public void Estilos_escondidos_na_pasta_das_planilhas_nao_escapam_do_teto()
+    {
+        var arq = Caminho("estilo_oculto.xlsx");
+        CriarPacote(arq, new()
+        {
+            ["_rels/.rels"] = $"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"{Rel}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
+            ["xl/_rels/workbook.xml.rels"] = $"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"{Rel}/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"r2\" Type=\"{Rel}/styles\" Target=\"/xl/worksheets/estilo.xml\"/></Relationships>",
+            ["xl/workbook.xml"] = "<workbook/>",
+            ["xl/worksheets/sheet1.xml"] = "<worksheet><sheetData/></worksheet>",
+        }, ("xl/worksheets/estilo.xml", "<styleSheet><cellXfs>", "<xf/>", "</cellXfs></styleSheet>"));
+
+        var erro = Assert.Throws<ConversaoException>(() => Pacote.Validar(arq, CancellationToken.None));
+
+        Assert.Contains("3.000.000 elementos", erro.Message);
+    }
+
+    [Fact]
+    public void Documento_do_word_na_pasta_das_planilhas_nao_escapa_do_teto()
+    {
+        var arq = Caminho("docx_oculto.docx");
+        CriarPacote(arq, new()
+        {
+            ["_rels/.rels"] = $"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"{Rel}/officeDocument\" Target=\"xl/worksheets/d.xml\"/></Relationships>",
+        }, ("xl/worksheets/d.xml", "<document><body>", "<p/>", "</body></document>"));
+
+        var erro = Assert.Throws<ConversaoException>(() => Pacote.Validar(arq, CancellationToken.None));
+
+        Assert.Contains("3.000.000 elementos", erro.Message);
+    }
+
+    [Theory]
+    [InlineData("xl/", "worksheets/sheet1.xml", "xl/worksheets/sheet1.xml")]
+    [InlineData("xl/", "/xl/sharedStrings.xml", "xl/sharedStrings.xml")]
+    [InlineData("xl/", "../word/./document.xml", "word/document.xml")]
+    [InlineData("", "xl/work%20book.xml", "xl/work book.xml")]
+    public void Alvo_de_relacionamento_e_resolvido(string pasta, string alvo, string esperado) =>
+        Assert.Equal(esperado, Pacote.ResolverAlvo(pasta, alvo));
 
     [Fact]
     public async Task Html_link_javascript_vira_texto_simples()
