@@ -35,6 +35,15 @@
     <ProjectReference Include="..\ConversorRapido.Core\ConversorRapido.Core.csproj" />
   </ItemGroup>
 
+  <!-- Mesma logo da versão em Python ("M↓" azul): ícone do .exe e da janela. -->
+  <PropertyGroup>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="icone.ico" LogicalName="icone.ico" />
+    <None Remove="icone.png" />
+  </ItemGroup>
+
   <!-- A acessibilidade do WinForms (UI Automation: Narrador, Acesso por Voz) passa por COM embutido.
        PublishTrimmed desliga esse suporte por padrão, e a janela dava TypeLoadException quando um
        leitor de tela a consultava. Religado aqui; conferido com testes/uia no .exe publicado. -->

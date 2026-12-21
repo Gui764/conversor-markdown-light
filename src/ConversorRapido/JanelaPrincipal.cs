@@ -36,8 +36,9 @@ internal sealed class JanelaPrincipal : Form
     private int _lendoPastas;
     private string? _ultimoMd;
 
-    private readonly Label _titulo = new() { Text = "Conversor Rápido", AutoSize = true };
-    private readonly Label _subtitulo = new() { AutoSize = true };
+    private readonly Label _titulo = new() { Text = "Conversor Rápido", AutoSize = true, Margin = new Padding(0) };
+    private readonly Label _versao = new() { AutoSize = true, Margin = new Padding(0, 13, 0, 0) };
+    private readonly Label _subtitulo = new() { AutoSize = true, Margin = new Padding(12, 12, 0, 0) };
     private readonly ListView _lista = new()
     {
         View = View.Details,
@@ -49,17 +50,21 @@ internal sealed class JanelaPrincipal : Form
         BorderStyle = BorderStyle.FixedSingle,
         OwnerDraw = true,
     };
-    private readonly Label _rotuloPrevia = new() { Text = "Prévia", AutoSize = true, Padding = new Padding(0, 0, 0, 4) };
+    private readonly Label _rotuloPrevia = new() { Text = "Pré-visualização", AutoSize = true, Padding = new Padding(0, 0, 0, 6) };
     private readonly TextBox _previa = new()
     {
         Multiline = true,
         ReadOnly = true,
         ScrollBars = ScrollBars.Vertical,
         Dock = DockStyle.Fill,
-        Font = new Font("Consolas", 10f),
+        Font = FonteMonoespacada(),
         BorderStyle = BorderStyle.FixedSingle,
         AllowDrop = true,
     };
+
+    /// <summary>Cascadia Mono como na versão em Python; Consolas onde ela não estiver instalada.</summary>
+    private static Font FonteMonoespacada() =>
+        FontFamily.Families.Any(f => f.Name == "Cascadia Mono") ? new Font("Cascadia Mono", 10f) : new Font("Consolas", 10f);
     private readonly Button _btnArquivos = Botao("Adicionar arquivos…");
     private readonly Button _btnPasta = Botao("Adicionar pasta…");
     private readonly Button _btnRemover = Botao("Remover");
@@ -67,7 +72,7 @@ internal sealed class JanelaPrincipal : Form
     private readonly CheckBox _chkPasta = new() { Text = "Salvar tudo nesta pasta:", AutoSize = true, Margin = new Padding(0, 7, 6, 0) };
     private readonly TextBox _txtPasta = new() { Width = 460, Margin = new Padding(0, 4, 6, 0) };
     private readonly Button _btnEscolher = Botao("Escolher…");
-    private readonly ProgressBar _barra = new() { Dock = DockStyle.Fill, Height = 18, Margin = new Padding(0, 6, 12, 6) };
+    private readonly BarraDeProgresso _barra = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 9, 12, 9) };
     private readonly Label _status = new()
     {
         AutoSize = false,
@@ -83,21 +88,121 @@ internal sealed class JanelaPrincipal : Form
     private readonly Button _btnAbrir = Botao("Abrir .md");
     private readonly SplitContainer _divisao = new() { Dock = DockStyle.Fill };
 
-    private static readonly Color AzulDestaque = Color.FromArgb(0, 103, 192);
-
-    private Color _corTexto, _corSecundaria, _corBorda, _corCabecalho, _corVerde, _corVermelho, _corBotaoDesativado;
-
-    /// <summary>Desativado, o botão fica cinza: azul com texto apagado tinha pouco contraste.</summary>
-    private void PintarBotaoConverter()
+    /// <summary>
+    /// Paleta da versão em Python (app.py), para os dois programas terem a mesma identidade.
+    /// Cada cor vem em par: (tema claro, tema escuro).
+    /// </summary>
+    private static class Paleta
     {
-        _btnConverter.BackColor = _btnConverter.Enabled ? AzulDestaque : _corBotaoDesativado;
-        _btnConverter.ForeColor = _btnConverter.Enabled ? Color.White : _corSecundaria;
+        public static readonly (string Claro, string Escuro)
+            Fundo = ("#f3f4f6", "#151619"),
+            Cartao = ("#ffffff", "#1f2024"),
+            Borda = ("#e3e5e9", "#2d2f34"),
+            Texto = ("#1d1f23", "#e8e9ec"),
+            Suave = ("#6b7280", "#9aa0a8"),
+            Acento = ("#2563eb", "#4f8cff"),
+            AcentoHover = ("#1d4ed8", "#3b78f0"),
+            AcentoOff = ("#93b4f5", "#30497a"),
+            Secundario = ("#eef0f3", "#2a2c31"),
+            Botao = ("#4b5563", "#3d4048"),
+            BotaoHover = ("#374151", "#4a4e57"),
+            BotaoOff = ("#a8aeb8", "#2c2e34"),
+            BrancoOff = ("#ffffff", "#c4c8cf"),
+            Selecao = ("#dbe7ff", "#24324d"),
+            Ok = ("#15803d", "#4ade80"),
+            Erro = ("#b91c1c", "#f87171"),
+            Andamento = ("#a16207", "#facc15");
+
+        public static Color De((string Claro, string Escuro) par, bool escuro) =>
+            ColorTranslator.FromHtml(escuro ? par.Escuro : par.Claro);
+    }
+
+    private bool _escuro;
+    private Color _corTexto, _corSecundaria, _corBorda, _corCartao, _corSelecao, _corVerde, _corVermelho, _corAndamento;
+
+    private Color Cor((string Claro, string Escuro) par) => Paleta.De(par, _escuro);
+
+    /// <summary>
+    /// Botões como na versão em Python: o principal em azul, os demais em cinza, sempre com texto
+    /// branco; desativados ficam num tom apagado da mesma cor.
+    /// </summary>
+    private void PintarBotao(Button b, bool principal)
+    {
+        b.FlatAppearance.BorderSize = 0;
+        b.FlatAppearance.MouseOverBackColor = Cor(principal ? Paleta.AcentoHover : Paleta.BotaoHover);
+        b.FlatAppearance.MouseDownBackColor = b.FlatAppearance.MouseOverBackColor;
+        b.BackColor = b.Enabled ? Cor(principal ? Paleta.Acento : Paleta.Botao) : Cor(principal ? Paleta.AcentoOff : Paleta.BotaoOff);
+        b.ForeColor = b.Enabled ? Color.White : Cor(Paleta.BrancoOff);
+    }
+
+    private void PintarBotoes()
+    {
+        foreach (var b in new[] { _btnConverter, _btnArquivos })
+            PintarBotao(b, principal: true);
+        foreach (var b in new[] { _btnPasta, _btnRemover, _btnLimpar, _btnEscolher, _btnAbrirPasta, _btnCopiar, _btnAbrir })
+            PintarBotao(b, principal: false);
+    }
+
+    /// <summary>Barra fina e arredondada como a da versão em Python (a ProgressBar do Windows não muda de cor).</summary>
+    private sealed class BarraDeProgresso : Control
+    {
+        private int _valor, _maximo = 100;
+
+        public BarraDeProgresso()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
+                     | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            Height = 8;
+        }
+
+        public Color CorDoFundo { get; set; } = Color.LightGray;
+        public Color CorDoProgresso { get; set; } = Color.RoyalBlue;
+
+        public int Maximum
+        {
+            get => _maximo;
+            set { _maximo = Math.Max(1, value); Invalidate(); }
+        }
+
+        public int Value
+        {
+            get => _valor;
+            set { _valor = Math.Clamp(value, 0, _maximo); Invalidate(); }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            e.Graphics.Clear(Parent?.BackColor ?? BackColor);
+            var area = new Rectangle(0, (Height - 8) / 2, Width - 1, 8);
+            using (var fundo = new SolidBrush(CorDoFundo))
+                Arredondado(e.Graphics, fundo, area);
+            var largura = (int)((long)area.Width * _valor / _maximo);
+            if (largura > 0)
+            {
+                using var frente = new SolidBrush(CorDoProgresso);
+                Arredondado(e.Graphics, frente, area with { Width = Math.Max(largura, 8) });
+            }
+        }
+
+        private static void Arredondado(Graphics g, Brush pincel, Rectangle r)
+        {
+            using var caminho = new System.Drawing.Drawing2D.GraphicsPath();
+            var d = r.Height;
+            caminho.AddArc(r.X, r.Y, d, d, 90, 180);
+            caminho.AddArc(r.Right - d, r.Y, d, d, 270, 180);
+            caminho.CloseFigure();
+            g.FillPath(pincel, caminho);
+        }
     }
 
     public JanelaPrincipal()
     {
         Text = "Conversor Rápido";
         Font = new Font("Segoe UI", 10f);
+        using (var icone = typeof(JanelaPrincipal).Assembly.GetManifestResourceStream("icone.ico"))
+            if (icone is not null)
+                Icon = new Icon(icone);
         ClientSize = new Size(1120, 700);
         MinimumSize = new Size(820, 520);
         StartPosition = FormStartPosition.CenterScreen;
@@ -113,7 +218,27 @@ internal sealed class JanelaPrincipal : Form
         AtualizarBotoes();
     }
 
-    private static Button Botao(string texto) => new()
+    /// <summary>
+    /// Botão plano que respeita a cor do texto também quando desativado (o Windows trocaria por
+    /// cinza-escuro, ilegível sobre o azul apagado). Fora isso, é um Button comum.
+    /// </summary>
+    private sealed class BotaoPlano : Button
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Enabled)
+            {
+                base.OnPaint(e);
+                return;
+            }
+            using var fundo = new SolidBrush(BackColor);
+            e.Graphics.FillRectangle(fundo, ClientRectangle);
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    private static Button Botao(string texto) => new BotaoPlano
     {
         Text = texto,
         AutoSize = true,
@@ -128,16 +253,23 @@ internal sealed class JanelaPrincipal : Form
 
     private void MontarLayout()
     {
-        _titulo.Font = new Font("Segoe UI Semibold", 16f);
-        _subtitulo.Text = "Arraste arquivos ou pastas para a lista.  "
-                          + "Word, Excel, PowerPoint, PDF, HTML, CSV, JSON, XML, TXT e imagens (OCR).";
-        _dica.SetToolTip(_subtitulo, "Extensões: "
+        // Mesma tipografia da versão em Python: título 22 px, seções 14 px, texto 13 px, detalhes 12 px.
+        _titulo.Font = new Font("Segoe UI Semibold", 16.5f);
+        var versao = typeof(JanelaPrincipal).Assembly.GetName().Version;
+        _versao.Text = versao is null ? "" : $" v{versao.Major}.{versao.Minor}.{versao.Build}";
+        _versao.Font = new Font("Segoe UI", 9f);
+        _subtitulo.Text = "Word, Excel, PowerPoint, PDF, HTML, imagens e mais  →  .md";
+        _subtitulo.Font = new Font("Segoe UI", 9f);
+        _dica.SetToolTip(_subtitulo, "Arraste arquivos ou pastas para a lista.\nExtensões: "
                                      + string.Join(" ", Conversor.Extensoes.Select(e => e.TrimStart('.')).Order()));
-        _subtitulo.Margin = new Padding(3, 0, 3, 10);
+        _rotuloPrevia.Font = new Font("Segoe UI Semibold", 10.5f);
 
-        _lista.Columns.Add("Arquivo", 210);
-        _lista.Columns.Add("Pasta", 150);
-        _lista.Columns.Add("Situação", 260);
+        _lista.Columns.Add("Arquivo", 230);
+        _lista.Columns.Add("Status", 140);
+        _lista.Columns.Add("Resultado", 240);
+        _lista.Font = new Font("Segoe UI", 10f);
+        // Linhas de 30 px como na versão em Python: o ListView usa a altura da lista de imagens.
+        _lista.SmallImageList = new ImageList { ImageSize = new Size(1, Math.Max(16, 30 * DeviceDpi / 96)) };
 
         var painelPrevia = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
         painelPrevia.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -165,16 +297,18 @@ internal sealed class JanelaPrincipal : Form
         var acoes = Fluxo(_btnConverter, _btnAbrirPasta, _btnCopiar, _btnAbrir);
         acoes.Margin = new Padding(0, 8, 0, 0);
 
-        var raiz = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(14) };
-        for (var i = 0; i < 7; i++)
-            raiz.RowStyles.Add(i == 3 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
-        raiz.Controls.Add(_titulo, 0, 0);
-        raiz.Controls.Add(_subtitulo, 0, 1);
-        raiz.Controls.Add(barraDeCima, 0, 2);
-        raiz.Controls.Add(_divisao, 0, 3);
-        raiz.Controls.Add(saida, 0, 4);
-        raiz.Controls.Add(progresso, 0, 5);
-        raiz.Controls.Add(acoes, 0, 6);
+        var cabecalho = Fluxo(_titulo, _versao, _subtitulo);
+        cabecalho.Margin = new Padding(0, 0, 0, 12);
+
+        var raiz = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(20, 16, 20, 16) };
+        for (var i = 0; i < 6; i++)
+            raiz.RowStyles.Add(i == 2 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
+        raiz.Controls.Add(cabecalho, 0, 0);
+        raiz.Controls.Add(barraDeCima, 0, 1);
+        raiz.Controls.Add(_divisao, 0, 2);
+        raiz.Controls.Add(saida, 0, 3);
+        raiz.Controls.Add(progresso, 0, 4);
+        raiz.Controls.Add(acoes, 0, 5);
         Controls.Add(raiz);
     }
 
@@ -204,8 +338,8 @@ internal sealed class JanelaPrincipal : Form
         }
 
         _lista.DrawColumnHeader += DesenharCabecalho;
-        _lista.DrawItem += (_, e) => e.DrawDefault = true;
-        _lista.DrawSubItem += (_, e) => e.DrawDefault = true;
+        _lista.DrawItem += (_, e) => e.DrawDefault = false; // tudo é desenhado em DesenharCelula
+        _lista.DrawSubItem += DesenharCelula;
         _lista.SelectedIndexChanged += (_, _) => SelecionouItem();
         _lista.DoubleClick += (_, _) => AbrirMd();
 
@@ -294,27 +428,25 @@ internal sealed class JanelaPrincipal : Form
 
     private void AplicarTema()
     {
-        var escuro = SistemaEscuro();
-        var fundo = escuro ? Color.FromArgb(32, 32, 32) : Color.FromArgb(243, 243, 243);
-        var superficie = escuro ? Color.FromArgb(43, 43, 43) : Color.White;
-        _corTexto = escuro ? Color.FromArgb(240, 240, 240) : Color.FromArgb(28, 28, 28);
-        _corSecundaria = escuro ? Color.FromArgb(170, 170, 170) : Color.FromArgb(96, 96, 96);
-        _corBorda = escuro ? Color.FromArgb(75, 75, 75) : Color.FromArgb(200, 200, 200);
-        _corCabecalho = escuro ? Color.FromArgb(50, 50, 50) : Color.FromArgb(235, 235, 235);
-        _corVerde = escuro ? Color.FromArgb(108, 203, 95) : Color.FromArgb(16, 124, 16);
-        _corVermelho = escuro ? Color.FromArgb(255, 153, 164) : Color.FromArgb(196, 43, 28);
+        var escuro = _escuro = SistemaEscuro();
+        var fundo = Cor(Paleta.Fundo);
+        _corCartao = Cor(Paleta.Cartao);
+        _corTexto = Cor(Paleta.Texto);
+        _corSecundaria = Cor(Paleta.Suave);
+        _corBorda = Cor(Paleta.Borda);
+        _corSelecao = Cor(Paleta.Selecao);
+        _corVerde = Cor(Paleta.Ok);
+        _corVermelho = Cor(Paleta.Erro);
+        _corAndamento = Cor(Paleta.Andamento);
 
         BackColor = fundo;
         ForeColor = _corTexto;
-        Pintar(this, fundo, superficie);
-        _subtitulo.ForeColor = _corSecundaria;
-        _status.ForeColor = _corSecundaria;
-        _rotuloPrevia.ForeColor = _corSecundaria;
-
-        _corBotaoDesativado = escuro ? Color.FromArgb(58, 58, 58) : Color.FromArgb(210, 210, 210);
-        PintarBotaoConverter();
-        _btnConverter.FlatAppearance.BorderSize = 0;
-        _btnConverter.FlatAppearance.MouseOverBackColor = Color.FromArgb(0, 90, 170);
+        Pintar(this, fundo, _corCartao);
+        _versao.ForeColor = _subtitulo.ForeColor = _status.ForeColor = _corSecundaria;
+        _barra.CorDoFundo = Cor(Paleta.Secundario);
+        _barra.CorDoProgresso = Cor(Paleta.Acento);
+        _barra.Invalidate();
+        PintarBotoes();
 
         foreach (ListViewItem linha in _lista.Items)
             Colorir(linha);
@@ -374,15 +506,30 @@ internal sealed class JanelaPrincipal : Form
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 
+    private static readonly Font FonteDoCabecalho = new("Segoe UI Semibold", 9f);
+
+    /// <summary>Cabeçalho discreto como na versão em Python: fundo do cartão, texto suave, só uma linha embaixo.</summary>
     private void DesenharCabecalho(object? sender, DrawListViewColumnHeaderEventArgs e)
     {
-        using var fundo = new SolidBrush(_corCabecalho);
+        using var fundo = new SolidBrush(_corCartao);
         e.Graphics.FillRectangle(fundo, e.Bounds);
-        TextRenderer.DrawText(e.Graphics, e.Header?.Text, _lista.Font, Rectangle.Inflate(e.Bounds, -6, 0), _corTexto,
+        TextRenderer.DrawText(e.Graphics, e.Header?.Text, FonteDoCabecalho, Rectangle.Inflate(e.Bounds, -8, 0), _corSecundaria,
             TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
         using var traco = new Pen(_corBorda);
-        e.Graphics.DrawLine(traco, e.Bounds.Right - 1, e.Bounds.Top + 4, e.Bounds.Right - 1, e.Bounds.Bottom - 4);
         e.Graphics.DrawLine(traco, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+    }
+
+    /// <summary>Linha selecionada em azul-claro (cor de seleção da versão em Python), sem o retângulo de foco.</summary>
+    private void DesenharCelula(object? sender, DrawListViewSubItemEventArgs e)
+    {
+        if (e.Item is null || e.SubItem is null)
+            return;
+        using var fundo = new SolidBrush(e.Item.Selected ? _corSelecao : _corCartao);
+        e.Graphics.FillRectangle(fundo, e.Bounds);
+        // Convertido: a linha fica com o texto normal e só o "✓ Convertido" em verde.
+        var cor = e.ColumnIndex == 1 && ItemDe(e.Item).Situacao == Situacao.Pronto ? _corVerde : e.Item.ForeColor;
+        TextRenderer.DrawText(e.Graphics, e.SubItem.Text, _lista.Font, Rectangle.Inflate(e.Bounds, -8, 0), cor,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
     [DllImport("dwmapi.dll")]
@@ -485,8 +632,8 @@ internal sealed class JanelaPrincipal : Form
                     continue;
                 var item = new ItemDaFila { Caminho = completo };
                 var linha = new ListViewItem(Path.GetFileName(completo)) { Tag = item, ToolTipText = completo };
-                linha.SubItems.Add(Path.GetDirectoryName(completo) ?? "");
-                linha.SubItems.Add("");
+                linha.SubItems.Add(""); // Status
+                linha.SubItems.Add(""); // Resultado
                 _lista.Items.Add(linha);
                 Mostrar(linha, Situacao.Fila);
                 n++;
@@ -508,23 +655,32 @@ internal sealed class JanelaPrincipal : Form
     {
         var item = ItemDe(linha);
         item.Situacao = situacao;
+        // Mesmos rótulos e símbolos da versão em Python.
+        linha.SubItems[1].Text = situacao switch
+        {
+            Situacao.Fila => "•  Na fila",
+            Situacao.Andamento => "⟳  Convertendo",
+            Situacao.Pronto => "✓  Convertido",
+            _ => "✕  Erro",
+        };
         linha.SubItems[2].Text = situacao switch
         {
-            Situacao.Fila => "Na fila",
-            Situacao.Andamento => "Convertendo…",
-            Situacao.Pronto => "Pronto → " + Path.GetFileName(item.Destino),
-            _ => "Erro: " + item.Erro,
+            Situacao.Pronto => Path.GetFileName(item.Destino) ?? "",
+            Situacao.Erro => item.Erro ?? "",
+            _ => "",
         };
         linha.ToolTipText = situacao == Situacao.Erro ? $"{item.Caminho}\n{item.Erro}" : item.Caminho;
         Colorir(linha);
     }
 
+    /// <summary>Cores por situação como na versão em Python: fila suave, andamento amarelo, erro vermelho.</summary>
     private void Colorir(ListViewItem linha) =>
         linha.ForeColor = ItemDe(linha).Situacao switch
         {
-            Situacao.Pronto => _corVerde,
+            Situacao.Pronto => _corTexto,
             Situacao.Erro => _corVermelho,
-            _ => _corTexto,
+            Situacao.Andamento => _corAndamento,
+            _ => _corSecundaria,
         };
 
     private void RemoverSelecionados()
@@ -558,7 +714,7 @@ internal sealed class JanelaPrincipal : Form
         if (_ultimoMd is null)
         {
             _previa.Clear();
-            _rotuloPrevia.Text = "Prévia";
+            _rotuloPrevia.Text = "Pré-visualização";
         }
         AtualizarBotoes();
     }
@@ -699,7 +855,7 @@ internal sealed class JanelaPrincipal : Form
                 MostrarPrevia(item.Destino);
             else if (item.Situacao == Situacao.Erro)
             {
-                _rotuloPrevia.Text = "Erro — " + Path.GetFileName(item.Caminho);
+                _rotuloPrevia.Text = "Pré-visualização  ·  erro em " + Path.GetFileName(item.Caminho);
                 _previa.Text = $"Não foi possível converter:\r\n\r\n{item.Erro}";
             }
         }
@@ -717,7 +873,7 @@ internal sealed class JanelaPrincipal : Form
             if (!leitor.EndOfStream)
                 texto += "\n\n… (prévia cortada; abra o arquivo para ver tudo)";
             _previa.Text = texto.Replace("\r\n", "\n").Replace("\n", "\r\n");
-            _rotuloPrevia.Text = "Prévia — " + Path.GetFileName(md);
+            _rotuloPrevia.Text = "Pré-visualização  ·  " + Path.GetFileName(md);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -853,7 +1009,6 @@ internal sealed class JanelaPrincipal : Form
 
         _btnConverter.Text = _ocupado ? "Cancelar" : "Converter";
         _btnConverter.Enabled = _ocupado ? _cancelar is { IsCancellationRequested: false } : livre && temPendente;
-        PintarBotaoConverter();
         _btnArquivos.Enabled = _btnPasta.Enabled = !_ocupado;
         _btnRemover.Enabled = livre && _lista.SelectedItems.Count > 0;
         _btnLimpar.Enabled = livre && temItens;
@@ -862,6 +1017,7 @@ internal sealed class JanelaPrincipal : Form
         var md = MdSelecionado();
         _btnCopiar.Enabled = _btnAbrir.Enabled = md is not null;
         _btnAbrirPasta.Enabled = md is not null || (_chkPasta.Checked && Directory.Exists(_txtPasta.Text));
+        PintarBotoes(); // as cores dependem de cada botão estar ativo ou não
     }
 
     // ---------------------------------------------------------------- fechar
