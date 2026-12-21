@@ -1,0 +1,388 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Text;
+using ConversorRapido.Core;
+using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Packaging;
+using UglyToad.PdfPig.Content;
+using UglyToad.PdfPig.Core;
+using UglyToad.PdfPig.Fonts.Standard14Fonts;
+using UglyToad.PdfPig.Writer;
+using A = DocumentFormat.OpenXml.Drawing;
+using P = DocumentFormat.OpenXml.Presentation;
+using S = DocumentFormat.OpenXml.Spreadsheet;
+using W = DocumentFormat.OpenXml.Wordprocessing;
+
+namespace ConversorRapido.Tests;
+
+public sealed class TestesConversores : IDisposable
+{
+    private readonly string _pasta = Directory.CreateTempSubdirectory("conversor-rapido-").FullName;
+
+    public void Dispose() => Directory.Delete(_pasta, recursive: true);
+
+    private string Caminho(string nome) => Path.Combine(_pasta, nome);
+
+    private static Task<string> Md(string caminho) => Conversor.ParaMarkdownAsync(caminho);
+
+    // ---------- Word ----------
+
+    [Fact]
+    public async Task Word_titulos_formatacao_links_listas_e_tabela()
+    {
+        var arq = Caminho("relatório.docx");
+        using (var doc = WordprocessingDocument.Create(arq, WordprocessingDocumentType.Document))
+        {
+            var principal = doc.AddMainDocumentPart();
+            // O id do estilo muda com o idioma do Word ("Ttulo1"); o nome interno é sempre "heading 1".
+            principal.AddNewPart<StyleDefinitionsPart>().Styles = new W.Styles(
+                new W.Style(new W.StyleName { Val = "heading 1" }) { Type = W.StyleValues.Paragraph, StyleId = "Ttulo1" });
+            principal.AddNewPart<NumberingDefinitionsPart>().Numbering = new W.Numbering(
+                new W.AbstractNum(new W.Level(new W.NumberingFormat { Val = W.NumberFormatValues.Bullet }) { LevelIndex = 0 })
+                { AbstractNumberId = 1 },
+                new W.AbstractNum(new W.Level(new W.NumberingFormat { Val = W.NumberFormatValues.Decimal }) { LevelIndex = 0 })
+                { AbstractNumberId = 2 },
+                new W.NumberingInstance(new W.AbstractNumId { Val = 1 }) { NumberID = 1 },
+                new W.NumberingInstance(new W.AbstractNumId { Val = 2 }) { NumberID = 2 });
+            var link = principal.AddHyperlinkRelationship(new Uri("https://example.com/"), true);
+
+            W.Run R(string t, bool negrito = false, bool italico = false)
+            {
+                var run = new W.Run();
+                if (negrito || italico)
+                    run.Append(new W.RunProperties(negrito ? new W.Bold() : new W.Italic()));
+                run.Append(new W.Text(t) { Space = SpaceProcessingModeValues.Preserve });
+                return run;
+            }
+
+            W.Paragraph Item(int lista, string t) => new(
+                new W.ParagraphProperties(new W.NumberingProperties(
+                    new W.NumberingLevelReference { Val = 0 }, new W.NumberingId { Val = lista })),
+                R(t));
+
+            W.TableRow Linha(params string[] c) => new(c.Select(x => new W.TableCell(new W.Paragraph(R(x)))));
+
+            principal.Document = new W.Document(new W.Body(
+                new W.Paragraph(new W.ParagraphProperties(new W.ParagraphStyleId { Val = "Ttulo1" }), R("Relatório", negrito: true)),
+                new W.Paragraph(R("Texto "), R("forte", negrito: true), R(" e "), R("leve", italico: true)),
+                new W.Paragraph(new W.Hyperlink(R("site")) { Id = link.Id }),
+                Item(1, "maçã"),
+                Item(2, "primeiro passo"),
+                new W.Table(Linha("Nome", "Idade"), Linha("Ana", "30"))));
+        }
+
+        var md = await Md(arq);
+
+        Assert.Contains("# Relatório\n", md);
+        Assert.Contains("Texto **forte** e *leve*", md);
+        Assert.Contains("[site](https://example.com/)", md);
+        Assert.Contains("- maçã\n", md);
+        Assert.Contains("1. primeiro passo\n", md);
+        Assert.Contains("| Nome | Idade |\n| --- | --- |\n| Ana | 30 |", md);
+    }
+
+    [Fact]
+    public async Task Word_corrompido_vira_mensagem_amigavel()
+    {
+        var arq = Caminho("quebrado.docx");
+        await File.WriteAllTextAsync(arq, "isto não é um zip");
+        var erro = await Assert.ThrowsAsync<ConversaoException>(() => Md(arq));
+        Assert.Contains("corrompido", erro.Message);
+    }
+
+    // ---------- Excel ----------
+
+    [Fact]
+    public async Task Excel_textos_numeros_datas_booleanos_e_planilha_vazia()
+    {
+        var arq = Caminho("vendas.xlsx");
+        using (var doc = SpreadsheetDocument.Create(arq, SpreadsheetDocumentType.Workbook))
+        {
+            var livro = doc.AddWorkbookPart();
+            livro.Workbook = new S.Workbook();
+            livro.AddNewPart<SharedStringTablePart>().SharedStringTable = new S.SharedStringTable(
+                new S.SharedStringItem(new S.Text("Produto")),
+                new S.SharedStringItem(new S.Text("Preço")),
+                new S.SharedStringItem(new S.Text("Café | forte")));
+            livro.AddNewPart<WorkbookStylesPart>().Stylesheet = new S.Stylesheet(new S.CellFormats(
+                new S.CellFormat { NumberFormatId = 0 },
+                new S.CellFormat { NumberFormatId = 14, ApplyNumberFormat = true }));
+
+            S.Cell Comp(string r, int i) => new(new S.CellValue(i.ToString())) { CellReference = r, DataType = S.CellValues.SharedString };
+            S.Cell Num(string r, string v, uint estilo = 0) => new(new S.CellValue(v)) { CellReference = r, StyleIndex = estilo };
+
+            var dados = livro.AddNewPart<WorksheetPart>();
+            dados.Worksheet = new S.Worksheet(new S.SheetData(
+                new S.Row(Comp("A1", 0), Comp("B1", 1),
+                    new S.Cell(new S.InlineString(new S.Text("Data"))) { CellReference = "C1", DataType = S.CellValues.InlineString })
+                { RowIndex = 1 },
+                new S.Row(Comp("A2", 2), Num("B2", "12.5"), Num("C2", "45658", estilo: 1),
+                    new S.Cell(new S.CellValue("1")) { CellReference = "D2", DataType = S.CellValues.Boolean })
+                { RowIndex = 2 },
+                new S.Row(Num("C3", "3")) { RowIndex = 3 }));
+            var vazia = livro.AddNewPart<WorksheetPart>();
+            vazia.Worksheet = new S.Worksheet(new S.SheetData());
+
+            livro.Workbook.AppendChild(new S.Sheets(
+                new S.Sheet { Name = "Vendas", SheetId = 1, Id = livro.GetIdOfPart(dados) },
+                new S.Sheet { Name = "Vazia", SheetId = 2, Id = livro.GetIdOfPart(vazia) }));
+        }
+
+        var md = await Md(arq);
+
+        Assert.Contains("## Vendas\n", md);
+        Assert.Contains("| Produto | Preço | Data |  |", md);
+        Assert.Contains("| Café \\| forte | 12.5 | 2025-01-01 | TRUE |", md);
+        Assert.Contains("|  |  | 3 |  |", md);
+        Assert.Contains("## Vazia\n\n*(planilha vazia)*", md);
+    }
+
+    [Theory]
+    [InlineData("A1", 0)]
+    [InlineData("Z9", 25)]
+    [InlineData("AA3", 26)]
+    [InlineData("XFD1", 16_383)]
+    [InlineData("ZZZZZZZZ1", 16_383)]
+    public void Excel_indice_da_coluna(string referencia, int esperado) =>
+        Assert.Equal(esperado, Excel.IndiceDaColuna(referencia));
+
+    [Theory]
+    [InlineData("dd/mm/yyyy", true)]
+    [InlineData("h:mm", true)]
+    [InlineData("#,##0.00", false)]
+    [InlineData("\"dias\" 0", false)]
+    [InlineData("[Red]0.00", false)]
+    [InlineData("General", false)]
+    public void Excel_formato_parece_data(string codigo, bool esperado) =>
+        Assert.Equal(esperado, Excel.PareceData(codigo));
+
+    // ---------- PowerPoint ----------
+
+    [Fact]
+    public async Task PowerPoint_titulo_texto_e_notas()
+    {
+        var arq = Caminho("aula.pptx");
+        using (var doc = PresentationDocument.Create(arq, PresentationDocumentType.Presentation))
+        {
+            var apresentacao = doc.AddPresentationPart();
+            var slide = apresentacao.AddNewPart<SlidePart>();
+            slide.Slide = new P.Slide(new P.CommonSlideData(new P.ShapeTree(
+                Forma(1, P.PlaceholderValues.Title, "Título do slide"),
+                Forma(2, null, "Primeiro ponto", "Segundo ponto"))));
+            slide.AddNewPart<NotesSlidePart>().NotesSlide = new P.NotesSlide(new P.CommonSlideData(new P.ShapeTree(
+                Forma(3, P.PlaceholderValues.Body, "Lembrar de sorrir"))));
+            apresentacao.Presentation = new P.Presentation(new P.SlideIdList(
+                new P.SlideId { Id = 256, RelationshipId = apresentacao.GetIdOfPart(slide) }));
+        }
+
+        var md = await Md(arq);
+
+        Assert.Contains("<!-- Slide 1 -->\n# Título do slide\n", md);
+        Assert.Contains("Primeiro ponto\nSegundo ponto", md);
+        Assert.Contains("### Notas:\nLembrar de sorrir", md);
+    }
+
+    private static P.Shape Forma(uint id, P.PlaceholderValues? tipo, params string[] paragrafos)
+    {
+        var app = new P.ApplicationNonVisualDrawingProperties();
+        if (tipo is { } t)
+            app.Append(new P.PlaceholderShape { Type = t });
+        var corpo = new P.TextBody(new A.BodyProperties());
+        foreach (var p in paragrafos)
+            corpo.Append(new A.Paragraph(new A.Run(new A.Text(p))));
+        return new P.Shape(
+            new P.NonVisualShapeProperties(
+                new P.NonVisualDrawingProperties { Id = id, Name = $"forma {id}" },
+                new P.NonVisualShapeDrawingProperties(),
+                app),
+            new P.ShapeProperties(),
+            corpo);
+    }
+
+    // ---------- PDF ----------
+
+    [Fact]
+    public async Task Pdf_com_texto()
+    {
+        var arq = Caminho("documento.pdf");
+        var construtor = new PdfDocumentBuilder();
+        var fonte = construtor.AddStandard14Font(Standard14Font.Helvetica);
+        construtor.AddPage(PageSize.A4).AddText("Ola mundo PDF", 12, new PdfPoint(25, 700), fonte);
+        await File.WriteAllBytesAsync(arq, construtor.Build());
+
+        Assert.Contains("Ola mundo PDF", await Md(arq));
+    }
+
+    [Fact]
+    public async Task Pdf_sem_texto_explica_que_falta_ocr()
+    {
+        var arq = Caminho("digitalizado.pdf");
+        var construtor = new PdfDocumentBuilder();
+        construtor.AddPage(PageSize.A4);
+        await File.WriteAllBytesAsync(arq, construtor.Build());
+
+        var erro = await Assert.ThrowsAsync<ConversaoException>(() => Md(arq));
+        Assert.Contains("não tem texto selecionável", erro.Message);
+    }
+
+    // ---------- HTML, CSV, JSON, texto ----------
+
+    [Fact]
+    public async Task Html_sem_scripts_com_titulos_e_links()
+    {
+        var arq = Caminho("pagina.html");
+        await File.WriteAllTextAsync(arq,
+            "<html><head><style>p{color:red}</style><script>alert('x')</script></head>" +
+            "<body><h1>Olá</h1><p>Veja o <a href=\"https://example.com\">site</a>.</p></body></html>");
+
+        var md = await Md(arq);
+
+        Assert.Contains("# Olá", md);
+        Assert.Contains("[site](https://example.com)", md);
+        Assert.DoesNotContain("alert", md);
+        Assert.DoesNotContain("color:red", md);
+    }
+
+    [Fact]
+    public async Task Csv_com_ponto_e_virgula_aspas_e_barra_vertical()
+    {
+        var arq = Caminho("tabela.csv");
+        await File.WriteAllTextAsync(arq, "nome;obs\r\nAna;\"disse \"\"oi\"\"; tchau\"\r\nBia;a|b\r\n\r\n");
+
+        var md = await Md(arq);
+
+        Assert.Equal("| nome | obs |\n| --- | --- |\n| Ana | disse \"oi\"; tchau |\n| Bia | a\\|b |\n", md);
+    }
+
+    [Fact]
+    public async Task Json_formatado_em_bloco_de_codigo()
+    {
+        var arq = Caminho("dados.json");
+        await File.WriteAllTextAsync(arq, "{\"nome\":\"João\",\"itens\":[1,2]}");
+
+        var md = await Md(arq);
+
+        Assert.StartsWith("```json\n{\n  \"nome\": \"João\",", md);
+        Assert.EndsWith("}\n```\n", md);
+    }
+
+    [Fact]
+    public async Task Json_invalido_aparece_como_esta()
+    {
+        var arq = Caminho("ruim.json");
+        await File.WriteAllTextAsync(arq, "{ isto não é json");
+        Assert.Equal("```json\n{ isto não é json\n```\n", await Md(arq));
+    }
+
+    [Fact]
+    public async Task Texto_em_windows_1252_e_lido_com_acentos()
+    {
+        var arq = Caminho("antigo.txt");
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        await File.WriteAllBytesAsync(arq, Encoding.GetEncoding(1252).GetBytes("ação e coração"));
+        Assert.Equal("ação e coração\n", await Md(arq));
+    }
+
+    [Fact]
+    public async Task Binario_renomeado_para_txt_e_recusado()
+    {
+        var arq = Caminho("falso.txt");
+        await File.WriteAllBytesAsync(arq, [0x50, 0x4B, 0x03, 0x04, 0x00, 0x00, 0x01, 0x02]);
+        var erro = await Assert.ThrowsAsync<ConversaoException>(() => Md(arq));
+        Assert.Contains("não é texto", erro.Message);
+    }
+
+    // ---------- Imagem (OCR do Windows) ----------
+
+    [Fact]
+    public async Task Imagem_com_texto_passa_pelo_ocr()
+    {
+        var arq = Caminho("print.png");
+        using (var bmp = new Bitmap(1000, 220))
+        using (var g = Graphics.FromImage(bmp))
+        using (var fonte = new Font("Arial", 48, FontStyle.Bold))
+        {
+            g.Clear(Color.White);
+            g.DrawString("CONVERSOR RAPIDO 2026", fonte, Brushes.Black, 20, 60);
+            bmp.Save(arq, ImageFormat.Png);
+        }
+
+        var md = await Md(arq);
+
+        Assert.StartsWith("# print\n", md);
+        Assert.Contains("CONVERSOR", md);
+    }
+
+    [Fact]
+    public async Task Ocr_respeita_cancelamento()
+    {
+        var arq = Caminho("cancelar.png");
+        using (var bmp = new Bitmap(50, 50))
+            bmp.Save(arq, ImageFormat.Png);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Conversor.ConverterAsync(arq, null, cts.Token));
+    }
+
+    // ---------- Gravação e regras gerais ----------
+
+    [Fact]
+    public async Task Nunca_sobrescreve_e_nao_deixa_temporario()
+    {
+        var arq = Caminho("ação.txt");
+        await File.WriteAllTextAsync(arq, "olá");
+
+        var r1 = await Conversor.ConverterAsync(arq, null);
+        var r2 = await Conversor.ConverterAsync(arq, null);
+
+        Assert.True(r1.Ok && r2.Ok);
+        Assert.Equal(Caminho("ação.md"), r1.Destino);
+        Assert.Equal(Caminho("ação (2).md"), r2.Destino);
+        Assert.Equal("olá\n", await File.ReadAllTextAsync(r1.Destino!));
+        Assert.Empty(Directory.GetFiles(_pasta, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task Grava_na_pasta_escolhida_criando_se_preciso()
+    {
+        var arq = Caminho("nota.txt");
+        await File.WriteAllTextAsync(arq, "oi");
+        var saida = Caminho(Path.Combine("saida", "sub"));
+
+        var r = await Conversor.ConverterAsync(arq, saida);
+
+        Assert.Equal(Path.Combine(saida, "nota.md"), r.Destino);
+    }
+
+    [Fact]
+    public async Task Formato_nao_suportado_e_arquivo_sumido_viram_erro_no_resultado()
+    {
+        var mp3 = Caminho("musica.mp3");
+        await File.WriteAllBytesAsync(mp3, [1, 2, 3]);
+
+        var r1 = await Conversor.ConverterAsync(mp3, null);
+        var r2 = await Conversor.ConverterAsync(Caminho("nao-existe.docx"), null);
+
+        Assert.Contains("ainda não é suportado", r1.Erro);
+        Assert.Contains("não existe", r2.Erro);
+    }
+
+    [Fact]
+    public async Task Arquivo_acima_do_limite_e_recusado_sem_ler()
+    {
+        var arq = Caminho("enorme.txt");
+        using (var f = File.Create(arq))
+            f.SetLength(Conversor.LimiteArquivo + 1);
+
+        var r = await Conversor.ConverterAsync(arq, null);
+
+        Assert.Contains("limite de 300 MB", r.Erro);
+    }
+
+    [Fact]
+    public void Normalizar_limpa_espacos_e_linhas_vazias()
+    {
+        Assert.Equal("a\n\nb\n", Conversor.Normalizar("\r\n\na  \r\n\r\n\r\n\r\nb\n\n"));
+        Assert.Equal("", Conversor.Normalizar("\n\n"));
+    }
+}

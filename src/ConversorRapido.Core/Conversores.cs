@@ -1,0 +1,675 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Packaging;
+using UglyToad.PdfPig;
+using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
+using UglyToad.PdfPig.Exceptions;
+using A = DocumentFormat.OpenXml.Drawing;
+using P = DocumentFormat.OpenXml.Presentation;
+using S = DocumentFormat.OpenXml.Spreadsheet;
+using W = DocumentFormat.OpenXml.Wordprocessing;
+
+namespace ConversorRapido.Core;
+
+/// <summary>Word (.docx): títulos, listas, negrito/itálico, links e tabelas.</summary>
+internal static class Word
+{
+    private const int NivelMaximoDeTitulo = 6;
+
+    private sealed record Trecho(string Texto, bool Negrito, bool Italico, string? Link);
+
+    private sealed class Contexto
+    {
+        private readonly MainDocumentPart _parte;
+        private readonly Dictionary<string, string> _estilos;
+        private readonly Dictionary<(int, int), bool> _marcadores = new();
+
+        public bool EmLista { get; set; }
+
+        public Contexto(MainDocumentPart parte)
+        {
+            _parte = parte;
+            _estilos = (parte.StyleDefinitionsPart?.Styles?.Elements<W.Style>() ?? [])
+                .Where(s => s.StyleId?.Value is not null)
+                .GroupBy(s => s.StyleId!.Value!, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.First().StyleName?.Val?.Value?.ToLowerInvariant() ?? "",
+                    StringComparer.OrdinalIgnoreCase);
+        }
+
+        public string NomeDoEstilo(string? id) =>
+            id is not null && _estilos.TryGetValue(id, out var nome) ? nome : "";
+
+        public string? Link(string id) =>
+            _parte.HyperlinkRelationships.FirstOrDefault(r => r.Id == id)?.Uri.ToString();
+
+        public bool EhMarcador(int numId, int nivel)
+        {
+            if (_marcadores.TryGetValue((numId, nivel), out var sim))
+                return sim;
+            var numeracao = _parte.NumberingDefinitionsPart?.Numbering;
+            var instancia = numeracao?.Elements<W.NumberingInstance>()
+                .FirstOrDefault(n => n.NumberID?.Value == numId);
+            var abstrato = instancia?.AbstractNumId?.Val?.Value;
+            var nivelDef = numeracao?.Elements<W.AbstractNum>()
+                .FirstOrDefault(a => a.AbstractNumberId?.Value == abstrato)?
+                .Elements<W.Level>().FirstOrDefault(l => l.LevelIndex?.Value == nivel);
+            var formato = nivelDef?.NumberingFormat?.Val;
+            sim = formato is null || formato.Value.Equals(W.NumberFormatValues.Bullet);
+            _marcadores[(numId, nivel)] = sim;
+            return sim;
+        }
+    }
+
+    public static string Converter(string caminho)
+    {
+        using var doc = WordprocessingDocument.Open(caminho, false);
+        var principal = doc.MainDocumentPart;
+        var corpo = principal?.Document?.Body;
+        if (principal is null || corpo is null)
+            return "";
+
+        var ctx = new Contexto(principal);
+        var sb = new StringBuilder();
+        Blocos(sb, corpo, ctx);
+        return sb.ToString();
+    }
+
+    private static void Blocos(StringBuilder sb, OpenXmlElement pai, Contexto ctx)
+    {
+        foreach (var el in pai.ChildElements)
+        {
+            switch (el)
+            {
+                case W.Paragraph p:
+                    Paragrafo(sb, p, ctx);
+                    break;
+                case W.Table t:
+                    FecharLista(sb, ctx);
+                    Tabela(sb, t, ctx);
+                    break;
+                case W.SdtBlock sdt when sdt.SdtContentBlock is not null:
+                    Blocos(sb, sdt.SdtContentBlock, ctx);
+                    break;
+            }
+        }
+    }
+
+    private static void FecharLista(StringBuilder sb, Contexto ctx)
+    {
+        if (!ctx.EmLista)
+            return;
+        sb.Append('\n');
+        ctx.EmLista = false;
+    }
+
+    private static void Paragrafo(StringBuilder sb, W.Paragraph p, Contexto ctx)
+    {
+        var propriedades = p.ParagraphProperties;
+        var estilo = ctx.NomeDoEstilo(propriedades?.ParagraphStyleId?.Val?.Value);
+        var nivel = NivelDeTitulo(estilo);
+        if (nivel > 0)
+        {
+            var titulo = Inline(p, ctx, formatar: false).Replace('\n', ' ').Trim();
+            if (titulo.Length == 0)
+                return;
+            FecharLista(sb, ctx);
+            sb.Append('#', nivel).Append(' ').Append(titulo).Append("\n\n");
+            return;
+        }
+
+        var texto = Inline(p, ctx, formatar: true).Trim();
+        if (texto.Length == 0)
+            return;
+
+        var numeracao = propriedades?.NumberingProperties;
+        var numId = numeracao?.NumberingId?.Val?.Value ?? 0;
+        if (numId != 0 || estilo.StartsWith("list bullet", StringComparison.Ordinal))
+        {
+            var nivelDaLista = numeracao?.NumberingLevelReference?.Val?.Value ?? 0;
+            var marcador = numId == 0 || ctx.EhMarcador(numId, nivelDaLista) ? "- " : "1. ";
+            sb.Append(' ', 2 * Math.Clamp(nivelDaLista, 0, 8)).Append(marcador)
+              .Append(texto.Replace("\n", " ")).Append('\n');
+            ctx.EmLista = true;
+            return;
+        }
+
+        FecharLista(sb, ctx);
+        sb.Append(texto).Append("\n\n");
+    }
+
+    /// <summary>"title" vira #; "heading N" vira N cerquilhas (os nomes internos não mudam com o idioma).</summary>
+    internal static int NivelDeTitulo(string estilo)
+    {
+        if (estilo == "title")
+            return 1;
+        const string prefixo = "heading ";
+        return estilo.StartsWith(prefixo, StringComparison.Ordinal)
+               && int.TryParse(estilo.AsSpan(prefixo.Length), out var n)
+               && n is >= 1 and <= NivelMaximoDeTitulo
+            ? n
+            : 0;
+    }
+
+    private static string Inline(OpenXmlElement pai, Contexto ctx, bool formatar)
+    {
+        var trechos = new List<Trecho>();
+        Coletar(pai, trechos, null, ctx);
+
+        var sb = new StringBuilder();
+        var i = 0;
+        while (i < trechos.Count)
+        {
+            // Junta trechos vizinhos com a mesma formatação para não gerar "**a****b**".
+            var atual = trechos[i];
+            var junto = new StringBuilder(atual.Texto);
+            var j = i + 1;
+            while (j < trechos.Count && trechos[j] with { Texto = atual.Texto } == atual)
+                junto.Append(trechos[j++].Texto);
+            i = j;
+
+            var texto = junto.ToString();
+            if (formatar)
+                texto = Formatar(texto, atual.Negrito, atual.Italico);
+            if (formatar && atual.Link is not null && texto.Trim().Length > 0)
+                texto = $"[{texto}]({atual.Link.Replace(" ", "%20").Replace(")", "%29")})";
+            sb.Append(texto);
+        }
+        return sb.ToString();
+    }
+
+    private static string Formatar(string texto, bool negrito, bool italico)
+    {
+        if (!negrito && !italico)
+            return texto;
+        var miolo = texto.Trim();
+        if (miolo.Length == 0)
+            return texto;
+        var marca = negrito && italico ? "***" : negrito ? "**" : "*";
+        var inicio = texto.IndexOf(miolo, StringComparison.Ordinal);
+        return texto[..inicio] + marca + miolo + marca + texto[(inicio + miolo.Length)..];
+    }
+
+    private static void Coletar(OpenXmlElement pai, List<Trecho> trechos, string? link, Contexto ctx)
+    {
+        foreach (var filho in pai.ChildElements)
+        {
+            switch (filho)
+            {
+                case W.Run r:
+                    var texto = TextoDoRun(r);
+                    if (texto.Length > 0)
+                    {
+                        var props = r.RunProperties;
+                        trechos.Add(new Trecho(texto, Ligado(props?.Bold), Ligado(props?.Italic), link));
+                    }
+                    break;
+                case W.Hyperlink h:
+                    var url = h.Id?.Value is string id ? ctx.Link(id) : null;
+                    Coletar(h, trechos, url ?? link, ctx);
+                    break;
+                case W.DeletedRun or W.ParagraphProperties or W.RunProperties:
+                    break;
+                default:
+                    if (filho.HasChildren)
+                        Coletar(filho, trechos, link, ctx);
+                    break;
+            }
+        }
+    }
+
+    private static bool Ligado(W.OnOffType? valor) => valor is not null && (valor.Val is null || valor.Val.Value);
+
+    private static string TextoDoRun(W.Run r)
+    {
+        var sb = new StringBuilder();
+        foreach (var c in r.ChildElements)
+        {
+            switch (c)
+            {
+                case W.Text t:
+                    sb.Append(t.Text);
+                    break;
+                case W.TabChar:
+                    sb.Append(' ');
+                    break;
+                case W.Break or W.CarriageReturn:
+                    sb.Append('\n');
+                    break;
+                case W.NoBreakHyphen:
+                    sb.Append('-');
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static void Tabela(StringBuilder sb, W.Table t, Contexto ctx)
+    {
+        var linhas = t.Elements<W.TableRow>()
+            .Select(tr => (IReadOnlyList<string>)tr.Elements<W.TableCell>()
+                .Select(c => string.Join(" ", c.Elements<W.Paragraph>()
+                    .Select(p => Inline(p, ctx, formatar: true).Trim())
+                    .Where(s => s.Length > 0)))
+                .ToList())
+            .ToList();
+        Md.Tabela(sb, linhas);
+    }
+}
+
+/// <summary>Excel (.xlsx): uma seção por planilha, com tabela; datas em yyyy-MM-dd.</summary>
+internal static class Excel
+{
+    private static readonly HashSet<uint> FormatosDeDataEmbutidos = [14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47];
+    private const double MenorDataOle = -657435.0;
+    private const double MaiorDataOle = 2958465.99999999;
+    private static readonly Regex PartesSemData = new(@"""[^""]*""|\[[^\]]*\]|\\.", RegexOptions.Compiled);
+
+    public static string Converter(string caminho)
+    {
+        using var doc = SpreadsheetDocument.Open(caminho, false);
+        var livro = doc.WorkbookPart;
+        var planilhas = livro?.Workbook?.Sheets?.Elements<S.Sheet>();
+        if (livro is null || planilhas is null)
+            return "";
+
+        var compartilhadas = livro.SharedStringTablePart?.SharedStringTable?
+            .Elements<S.SharedStringItem>().Select(TextoDoItem).ToArray() ?? [];
+        var estiloEhData = EstilosDeData(livro);
+
+        var sb = new StringBuilder();
+        foreach (var planilha in planilhas)
+        {
+            if (planilha.Id?.Value is not string id || livro.GetPartById(id) is not WorksheetPart parte)
+                continue;
+            sb.Append("## ").Append(planilha.Name?.Value ?? "Planilha").Append("\n\n");
+            var linhas = LerLinhas(parte, compartilhadas, estiloEhData);
+            if (linhas.Count == 0)
+                sb.Append("*(planilha vazia)*\n\n");
+            else
+                Md.Tabela(sb, linhas);
+        }
+        return sb.ToString();
+    }
+
+    private static string TextoDoItem(S.SharedStringItem item) =>
+        string.Concat(item.Elements<S.Text>().Select(t => t.Text))
+        + string.Concat(item.Elements<S.Run>().Select(r => r.Text?.Text));
+
+    private static bool[] EstilosDeData(WorkbookPart livro)
+    {
+        var folha = livro.WorkbookStylesPart?.Stylesheet;
+        if (folha is null)
+            return [];
+        var personalizados = (folha.NumberingFormats?.Elements<S.NumberingFormat>() ?? [])
+            .Where(n => n.NumberFormatId?.Value is not null)
+            .GroupBy(n => n.NumberFormatId!.Value)
+            .ToDictionary(g => g.Key, g => g.First().FormatCode?.Value ?? "");
+        return (folha.CellFormats?.Elements<S.CellFormat>() ?? [])
+            .Select(cf =>
+            {
+                var id = cf.NumberFormatId?.Value ?? 0;
+                return FormatosDeDataEmbutidos.Contains(id)
+                       || (personalizados.TryGetValue(id, out var codigo) && PareceData(codigo));
+            })
+            .ToArray();
+    }
+
+    internal static bool PareceData(string codigo)
+    {
+        var limpo = PartesSemData.Replace(codigo, "").ToLowerInvariant();
+        return limpo != "general" && limpo.IndexOfAny(['d', 'y', 'h', 's']) >= 0;
+    }
+
+    private static List<IReadOnlyList<string>> LerLinhas(WorksheetPart parte, string[] compartilhadas, bool[] datas)
+    {
+        var linhas = new List<IReadOnlyList<string>>();
+        using var leitor = OpenXmlReader.Create(parte);
+        if (!leitor.Read())
+            return linhas;
+        while (!leitor.EOF)
+        {
+            if (leitor.ElementType != typeof(S.Row) || !leitor.IsStartElement)
+            {
+                if (!leitor.Read())
+                    break;
+                continue;
+            }
+            // LoadCurrentElement já avança o leitor para o próximo elemento.
+            if (leitor.LoadCurrentElement() is not S.Row linha)
+                continue;
+
+            var valores = new List<string>();
+            foreach (var celula in linha.Elements<S.Cell>())
+            {
+                if (celula.CellReference?.Value is string referencia)
+                {
+                    var coluna = IndiceDaColuna(referencia);
+                    while (valores.Count < coluna)
+                        valores.Add("");
+                }
+                valores.Add(Valor(celula, compartilhadas, datas));
+            }
+            while (valores.Count > 0 && valores[^1].Length == 0)
+                valores.RemoveAt(valores.Count - 1);
+            if (valores.Count > 0)
+                linhas.Add(valores);
+        }
+        return linhas;
+    }
+
+    /// <summary>"A1" → 0, "Z9" → 25, "AA3" → 26.</summary>
+    internal static int IndiceDaColuna(string referencia)
+    {
+        var indice = 0;
+        foreach (var c in referencia)
+        {
+            if (!char.IsAsciiLetter(c))
+                break;
+            indice = indice * 26 + (char.ToUpperInvariant(c) - 'A' + 1);
+            if (indice > 16_384)
+                break; // limite de colunas do Excel; evita referências absurdas
+        }
+        return Math.Max(0, Math.Min(indice, 16_384) - 1);
+    }
+
+    private static string Valor(S.Cell celula, string[] compartilhadas, bool[] datas)
+    {
+        var bruto = celula.CellValue?.Text;
+        var tipo = celula.DataType?.Value;
+
+        if (tipo == S.CellValues.SharedString)
+            return int.TryParse(bruto, out var i) && i >= 0 && i < compartilhadas.Length ? compartilhadas[i] : "";
+        if (tipo == S.CellValues.InlineString)
+            return celula.InlineString?.InnerText ?? "";
+        if (tipo == S.CellValues.Boolean)
+            return bruto == "1" ? "TRUE" : "FALSE";
+        if (tipo is not null && tipo != S.CellValues.Number)
+            return bruto ?? "";
+        if (!double.TryParse(bruto, NumberStyles.Float, CultureInfo.InvariantCulture, out var numero))
+            return bruto ?? "";
+
+        var estilo = celula.StyleIndex?.Value ?? 0;
+        if (estilo < datas.Length && datas[estilo] && numero is >= MenorDataOle and <= MaiorDataOle)
+        {
+            var data = DateTime.FromOADate(numero);
+            if (numero is >= 0 and < 1)
+                return data.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            return data.TimeOfDay == TimeSpan.Zero
+                ? data.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                : data.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        }
+        return numero.ToString("G15", CultureInfo.InvariantCulture);
+    }
+}
+
+/// <summary>PowerPoint (.pptx): um bloco por slide, com título, textos, tabelas e notas.</summary>
+internal static class PowerPoint
+{
+    public static string Converter(string caminho)
+    {
+        using var doc = PresentationDocument.Open(caminho, false);
+        var apresentacao = doc.PresentationPart;
+        var slides = apresentacao?.Presentation?.SlideIdList?.Elements<P.SlideId>();
+        if (apresentacao is null || slides is null)
+            return "";
+
+        var sb = new StringBuilder();
+        var numero = 0;
+        foreach (var slide in slides)
+        {
+            numero++;
+            if (slide.RelationshipId?.Value is not string rel || apresentacao.GetPartById(rel) is not SlidePart parte)
+                continue;
+            sb.Append("<!-- Slide ").Append(numero).Append(" -->\n");
+            if (parte.Slide?.CommonSlideData?.ShapeTree is { } arvore)
+                Formas(sb, arvore);
+
+            var notas = (parte.NotesSlidePart?.NotesSlide?.CommonSlideData?.ShapeTree?.Elements<P.Shape>() ?? [])
+                .Where(s => Placeholder(s) == P.PlaceholderValues.Body)
+                .Select(TextoDaForma)
+                .Where(t => t.Length > 0)
+                .ToList();
+            if (notas.Count > 0)
+                sb.Append("### Notas:\n").AppendJoin("\n", notas).Append("\n\n");
+        }
+        return sb.ToString();
+    }
+
+    private static void Formas(StringBuilder sb, OpenXmlElement arvore)
+    {
+        foreach (var el in arvore.ChildElements)
+        {
+            switch (el)
+            {
+                case P.Shape forma:
+                    var texto = TextoDaForma(forma);
+                    if (texto.Length == 0)
+                        break;
+                    var tipo = Placeholder(forma);
+                    if (tipo == P.PlaceholderValues.Title || tipo == P.PlaceholderValues.CenteredTitle)
+                        sb.Append("# ").Append(texto.Replace('\n', ' ')).Append("\n\n");
+                    else
+                        sb.Append(texto).Append("\n\n");
+                    break;
+                case P.GraphicFrame quadro when quadro.Descendants<A.Table>().FirstOrDefault() is { } tabela:
+                    var linhas = tabela.Elements<A.TableRow>()
+                        .Select(r => (IReadOnlyList<string>)r.Elements<A.TableCell>()
+                            .Select(c => string.Join(" ", c.Descendants<A.Paragraph>().Select(TextoDoParagrafo)
+                                .Where(t => t.Length > 0)))
+                            .ToList())
+                        .ToList();
+                    Md.Tabela(sb, linhas);
+                    break;
+                case P.Picture imagem:
+                    var descricao = imagem.NonVisualPictureProperties?.NonVisualDrawingProperties?.Description?.Value;
+                    if (!string.IsNullOrWhiteSpace(descricao))
+                        sb.Append("*[imagem: ").Append(descricao.Replace('\n', ' ').Trim()).Append("]*\n\n");
+                    break;
+                case P.GroupShape grupo:
+                    Formas(sb, grupo);
+                    break;
+            }
+        }
+    }
+
+    private static P.PlaceholderValues? Placeholder(P.Shape forma)
+    {
+        var ph = forma.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties?.PlaceholderShape;
+        if (ph is null)
+            return null;
+        // Placeholder sem tipo explícito é, pela especificação, do tipo "body".
+        return ph.Type?.Value ?? P.PlaceholderValues.Body;
+    }
+
+    private static string TextoDaForma(P.Shape forma) =>
+        forma.TextBody is null
+            ? ""
+            : string.Join("\n", forma.TextBody.Elements<A.Paragraph>().Select(TextoDoParagrafo).Where(t => t.Length > 0));
+
+    private static string TextoDoParagrafo(A.Paragraph p) =>
+        string.Concat(p.Descendants<A.Text>().Select(t => t.Text)).Trim();
+}
+
+/// <summary>PDF: texto de cada página na ordem de leitura. PDFs só de imagem ainda não têm OCR.</summary>
+internal static class Pdf
+{
+    public static string Converter(string caminho)
+    {
+        try
+        {
+            using var pdf = PdfDocument.Open(caminho);
+            var sb = new StringBuilder();
+            foreach (var pagina in pdf.GetPages())
+            {
+                var texto = ContentOrderTextExtractor.GetText(pagina);
+                if (!string.IsNullOrWhiteSpace(texto))
+                    sb.Append(texto.Trim()).Append("\n\n");
+            }
+            if (sb.Length == 0)
+                throw new ConversaoException(
+                    "o PDF não tem texto selecionável (parece digitalizado); OCR de PDF ainda não está na versão light.");
+            return sb.ToString();
+        }
+        catch (PdfDocumentEncryptedException e)
+        {
+            throw new ConversaoException("o PDF está protegido por senha.", e);
+        }
+    }
+}
+
+/// <summary>HTML: remove scripts e estilos e converte o resto com ReverseMarkdown.</summary>
+internal static class Html
+{
+    private static readonly Regex SemConteudo = new(
+        @"<(script|style|noscript|template)\b[^>]*>.*?</\1\s*>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled,
+        TimeSpan.FromSeconds(5));
+
+    public static string Converter(string caminho)
+    {
+        var html = Arquivos.LerTexto(caminho);
+        try
+        {
+            html = SemConteudo.Replace(html, "");
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // HTML patológico (muitas tags abertas sem fechar): converte sem a limpeza.
+        }
+        var config = new ReverseMarkdown.Config { GithubFlavored = true };
+        config.Tags.Unknown = ReverseMarkdown.Config.UnknownTagsOption.Bypass;
+        config.Formatting.RemoveComments = true;
+        config.Links.SmartHref = true;
+        return new ReverseMarkdown.Converter(config).Convert(html);
+    }
+}
+
+/// <summary>CSV: detecta ; , ou tab e monta uma tabela.</summary>
+internal static class Csv
+{
+    public static string Converter(string caminho)
+    {
+        var texto = Arquivos.LerTexto(caminho);
+        var linhas = Ler(texto, DetectarSeparador(texto));
+        var sb = new StringBuilder();
+        Md.Tabela(sb, linhas);
+        return sb.ToString();
+    }
+
+    internal static char DetectarSeparador(string texto)
+    {
+        int virgulas = 0, pontoEVirgulas = 0, tabs = 0;
+        var aspas = false;
+        foreach (var c in texto)
+        {
+            if (c == '"')
+                aspas = !aspas;
+            else if (!aspas && c == '\n')
+                break;
+            else if (!aspas)
+            {
+                if (c == ',') virgulas++;
+                else if (c == ';') pontoEVirgulas++;
+                else if (c == '\t') tabs++;
+            }
+        }
+        if (pontoEVirgulas >= virgulas && pontoEVirgulas >= tabs && pontoEVirgulas > 0)
+            return ';';
+        return tabs > virgulas ? '\t' : ',';
+    }
+
+    /// <summary>Leitura RFC 4180: aspas duplas escapam separadores, quebras e aspas ("").</summary>
+    internal static List<IReadOnlyList<string>> Ler(string texto, char separador)
+    {
+        var linhas = new List<IReadOnlyList<string>>();
+        var linha = new List<string>();
+        var campo = new StringBuilder();
+        var aspas = false;
+
+        void FecharCampo()
+        {
+            linha.Add(campo.ToString());
+            campo.Clear();
+        }
+
+        void FecharLinha()
+        {
+            FecharCampo();
+            if (linha.Count > 1 || linha[0].Length > 0)
+                linhas.Add(linha);
+            linha = new List<string>();
+        }
+
+        for (var i = 0; i < texto.Length; i++)
+        {
+            var c = texto[i];
+            if (aspas)
+            {
+                if (c != '"')
+                    campo.Append(c);
+                else if (i + 1 < texto.Length && texto[i + 1] == '"')
+                {
+                    campo.Append('"');
+                    i++;
+                }
+                else
+                    aspas = false;
+            }
+            else if (c == '"')
+                aspas = true;
+            else if (c == separador)
+                FecharCampo();
+            else if (c == '\n')
+                FecharLinha();
+            else if (c != '\r')
+                campo.Append(c);
+        }
+        if (campo.Length > 0 || linha.Count > 0)
+            FecharLinha();
+        return linhas;
+    }
+}
+
+/// <summary>Texto puro, JSON e XML.</summary>
+internal static class Texto
+{
+    private static readonly JsonWriterOptions JsonBonito = new()
+    {
+        Indented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, // só para exibir no .md, nunca em HTML
+    };
+
+    public static string Converter(string caminho) => Arquivos.LerTexto(caminho);
+
+    public static string ConverterCodigo(string caminho, string linguagem) =>
+        Md.BlocoDeCodigo(Arquivos.LerTexto(caminho), linguagem);
+
+    public static string ConverterJson(string caminho)
+    {
+        var texto = Arquivos.LerTexto(caminho);
+        try
+        {
+            using var doc = JsonDocument.Parse(texto, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip,
+            });
+            // Utf8JsonWriter em vez de JsonSerializer: não usa reflexão e funciona no .exe com trimming.
+            using var memoria = new MemoryStream();
+            using (var escritor = new Utf8JsonWriter(memoria, JsonBonito))
+                doc.RootElement.WriteTo(escritor);
+            texto = Encoding.UTF8.GetString(memoria.ToArray());
+        }
+        catch (JsonException)
+        {
+            // JSON inválido: mostra como está, dentro do bloco de código.
+        }
+        return Md.BlocoDeCodigo(texto, "json");
+    }
+}

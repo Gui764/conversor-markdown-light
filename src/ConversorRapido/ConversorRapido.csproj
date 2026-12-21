@@ -1,0 +1,38 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <AssemblyName>ConversorRapido</AssemblyName>
+    <Product>Conversor Rápido</Product>
+    <Version>0.1.0</Version>
+    <Authors>Guilherme</Authors>
+    <Copyright>MIT - Guilherme</Copyright>
+
+    <!-- Publicação: um único .exe com o .NET dentro, comprimido -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- Sem ReadyToRun (dobra o tamanho) e com trimming parcial: ~50 MB em vez de ~100 MB.
+         O WinForms não é oficialmente compatível com trimming; o modo "partial" só corta
+         bibliotecas que se declaram seguras, e o modo de linha de comando "converter" cobre todos os formatos. -->
+    <PublishReadyToRun>false</PublishReadyToRun>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
+    <_SuppressWinFormsTrimError>true</_SuppressWinFormsTrimError>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ConversorRapido.Core\ConversorRapido.Core.csproj" />
+  </ItemGroup>
+
+</Project>
