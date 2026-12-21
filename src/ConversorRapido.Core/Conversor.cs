@@ -441,6 +441,9 @@ internal static class Pacote
         {
             using var leitor = XmlReader.Create(new FluxoLimitado(entrada.Open(), orcamento, limite), config);
             long naLinha = 0, emFluxo = 0;
+            // Nível da unidade que vira árvore: <row> é Depth 2 na planilha; <si> é Depth 1 nas
+            // strings (lá os filhos <r>/<t> já estão em Depth 2 e não podem zerar o contador).
+            var nivelDaUnidade = entrada.FullName.Equals("xl/sharedStrings.xml", StringComparison.OrdinalIgnoreCase) ? 1 : 2;
             while (leitor.Read())
             {
                 if (leitor.NodeType != XmlNodeType.Element)
@@ -456,7 +459,7 @@ internal static class Pacote
                 }
                 // Planilha: <worksheet>(0) <sheetData>(1) <row>(2). Strings: <sst>(0) <si>(1).
                 // Cada elemento nesses níveis começa uma unidade nova, que é o que vira árvore.
-                if (leitor.Depth <= 2)
+                if (leitor.Depth <= nivelDaUnidade)
                     naLinha = 0;
                 if (++naLinha > ElementosPorLinha)
                     throw new ConversaoException(

@@ -703,6 +703,39 @@ public sealed class TestesConversores : IDisposable
     }
 
     [Fact]
+    public void String_compartilhada_gigante_e_recusada()
+    {
+        var arq = Caminho("si_gigante.xlsx");
+        using (var doc = SpreadsheetDocument.Create(arq, SpreadsheetDocumentType.Workbook))
+        {
+            var livro = doc.AddWorkbookPart();
+            livro.Workbook = new S.Workbook();
+            var strings = livro.AddNewPart<SharedStringTablePart>();
+            using (var w = OpenXmlWriter.Create(strings))
+            {
+                w.WriteStartElement(new S.SharedStringTable());
+                w.WriteStartElement(new S.SharedStringItem());
+                for (var i = 0; i < 60_000; i++) // 60 mil runs x 2 elementos > 100 mil numa só <si>
+                {
+                    w.WriteStartElement(new S.Run());
+                    w.WriteElement(new S.Text("x"));
+                    w.WriteEndElement();
+                }
+                w.WriteEndElement();
+                w.WriteEndElement();
+            }
+            var folha = livro.AddNewPart<WorksheetPart>();
+            folha.Worksheet = new S.Worksheet(new S.SheetData(new S.Row(
+                new S.Cell { CellReference = "A1", DataType = S.CellValues.SharedString, CellValue = new S.CellValue("0") })));
+            livro.Workbook.AppendChild(new S.Sheets(new S.Sheet { Id = livro.GetIdOfPart(folha), SheetId = 1, Name = "A" }));
+        }
+
+        var erro = Assert.Throws<ConversaoException>(() => Pacote.Validar(arq, CancellationToken.None));
+
+        Assert.Contains("mais de 100.000 elementos", erro.Message);
+    }
+
+    [Fact]
     public async Task Html_link_javascript_vira_texto_simples()
     {
         var arq = Caminho("js.html");
