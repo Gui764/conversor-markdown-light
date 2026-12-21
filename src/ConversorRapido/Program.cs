@@ -148,7 +148,8 @@ internal static class Program
     {
         RegistrarErro(ex);
         MessageBox.Show(
-            $"Aconteceu um erro inesperado:\n\n{ex.Message}\n\nOs detalhes foram salvos em:\n"
+            $"Aconteceu um erro inesperado:\n\n{(string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message)}"
+            + "\n\nOs detalhes foram salvos em:\n"
             + Path.Combine(Configuracao.Pasta, "erros.log"),
             "Conversor Rápido", MessageBoxButtons.OK, MessageBoxIcon.Error);
     }

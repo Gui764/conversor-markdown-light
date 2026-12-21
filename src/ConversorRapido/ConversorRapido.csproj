@@ -35,4 +35,11 @@
     <ProjectReference Include="..\ConversorRapido.Core\ConversorRapido.Core.csproj" />
   </ItemGroup>
 
+  <!-- A acessibilidade do WinForms (UI Automation: Narrador, Acesso por Voz) passa por COM embutido.
+       PublishTrimmed desliga esse suporte por padrão, e a janela dava TypeLoadException quando um
+       leitor de tela a consultava. Religado aqui; conferido com testes/uia no .exe publicado. -->
+  <PropertyGroup>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+  </PropertyGroup>
+
 </Project>

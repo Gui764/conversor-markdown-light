@@ -121,9 +121,8 @@ public static partial class Conversor
         catch (Exception e)
         {
             // As bibliotecas de leitura lançam tipos variados para arquivos corrompidos;
-            // todos viram uma mensagem única para o usuário, com o tipo para diagnóstico.
-            throw new ConversaoException(
-                $"o arquivo parece corrompido ou num formato inesperado ({e.GetType().Name}).", e);
+            // todos viram uma mensagem simples. O tipo fica em InnerException para diagnóstico.
+            throw new ConversaoException("o arquivo parece corrompido ou num formato inesperado.", e);
         }
 
         if (md.Length == 0)
@@ -148,7 +147,9 @@ public static partial class Conversor
             var pasta = string.IsNullOrWhiteSpace(pastaSaida)
                 ? Path.GetDirectoryName(Path.GetFullPath(caminho)) ?? "."
                 : pastaSaida;
-            var destino = GravarSemSobrescrever(Path.GetFileNameWithoutExtension(caminho), pasta, md, ".md");
+            // "dados.csv" e "dados.json" viram "dados.md" e "dados (json).md": dá para saber a origem.
+            var rotulo = Path.GetExtension(caminho).TrimStart('.').ToLowerInvariant();
+            var destino = GravarSemSobrescrever(Path.GetFileNameWithoutExtension(caminho), pasta, md, ".md", rotulo);
             return new Resultado(caminho, destino, null);
         }
         catch (ConversaoException e)
@@ -170,13 +171,16 @@ public static partial class Conversor
     /// (criada se preciso), sem sobrescrever. Devolve o caminho gravado.
     /// </summary>
     /// <exception cref="ArgumentException"><paramref name="nome"/> contém pasta ou caracteres inválidos.</exception>
-    public static string GravarSemSobrescrever(string nome, string pasta, string conteudo, string extensao)
+    public static string GravarSemSobrescrever(
+        string nome, string pasta, string conteudo, string extensao, string? rotulo = null)
     {
         // Impede "..\..\algo": o nome nunca pode sair da pasta escolhida.
         if (nome.Length == 0 || Path.GetFileName(nome) != nome || nome.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
             throw new ArgumentException("nome de arquivo inválido.", nameof(nome));
+        if (rotulo is not null && (rotulo.Length == 0 || rotulo.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
+            rotulo = null;
         Directory.CreateDirectory(pasta);
-        return Arquivos.GravarSemSobrescrever(nome, pasta, conteudo, extensao);
+        return Arquivos.GravarSemSobrescrever(nome, pasta, conteudo, extensao, rotulo);
     }
 
     [GeneratedRegex(@"\n{3,}")]
@@ -208,7 +212,7 @@ internal static class Arquivos
     /// Grava num temporário de nome curto e renomeia sem sobrescrever.
     /// O temporário nunca fica para trás, mesmo se a gravação falhar.
     /// </summary>
-    public static string GravarSemSobrescrever(string nome, string pasta, string conteudo, string extensao)
+    public static string GravarSemSobrescrever(string nome, string pasta, string conteudo, string extensao, string? rotulo)
     {
         var tmp = Path.Combine(pasta, $".{Guid.NewGuid():N}.tmp");
         try
@@ -216,7 +220,7 @@ internal static class Arquivos
             File.WriteAllText(tmp, conteudo, new UTF8Encoding(false));
             for (var n = 1; n <= TentativasDeNome; n++)
             {
-                var destino = Path.Combine(pasta, n == 1 ? $"{nome}{extensao}" : $"{nome} ({n}){extensao}");
+                var destino = Path.Combine(pasta, NomeCandidato(nome, extensao, rotulo, n));
                 if (File.Exists(destino))
                     continue;
                 try
@@ -243,6 +247,17 @@ internal static class Arquivos
             }
         }
     }
+
+    /// <summary>
+    /// Sem rótulo: nome, nome (2), nome (3)… Com rótulo "json": nome, nome (json), nome (json 2)…
+    /// </summary>
+    internal static string NomeCandidato(string nome, string extensao, string? rotulo, int n) => (n, rotulo) switch
+    {
+        (1, _) => $"{nome}{extensao}",
+        (_, null) => $"{nome} ({n}){extensao}",
+        (2, _) => $"{nome} ({rotulo}){extensao}",
+        _ => $"{nome} ({rotulo} {n - 1}){extensao}",
+    };
 
     /// <summary>Lê texto em UTF-8 (com ou sem BOM), UTF-16 (com ou sem BOM) ou, se falhar, Windows-1252.</summary>
     /// <exception cref="ConversaoException">O conteúdo não parece texto.</exception>

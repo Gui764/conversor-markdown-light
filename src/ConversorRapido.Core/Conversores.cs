@@ -606,7 +606,7 @@ internal static class Pdf
 internal static partial class Html
 {
     /// <summary>Aninhamento máximo de tags: acima disso o conversor fica quadrático ou estoura a pilha.</summary>
-    public const int ProfundidadeMaxima = 1000;
+    public const int ProfundidadeMaxima = 2000;
 
     // Uma regex por tag, cada uma com o próprio fechamento ("<script>x</style>y</script>" some inteiro).
     // NonBacktracking: tempo linear garantido, mesmo com milhares de tags sem fechar.

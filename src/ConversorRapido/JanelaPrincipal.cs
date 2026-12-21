@@ -83,7 +83,16 @@ internal sealed class JanelaPrincipal : Form
     private readonly Button _btnAbrir = Botao("Abrir .md");
     private readonly SplitContainer _divisao = new() { Dock = DockStyle.Fill };
 
-    private Color _corTexto, _corSecundaria, _corBorda, _corCabecalho, _corVerde, _corVermelho;
+    private static readonly Color AzulDestaque = Color.FromArgb(0, 103, 192);
+
+    private Color _corTexto, _corSecundaria, _corBorda, _corCabecalho, _corVerde, _corVermelho, _corBotaoDesativado;
+
+    /// <summary>Desativado, o botão fica cinza: azul com texto apagado tinha pouco contraste.</summary>
+    private void PintarBotaoConverter()
+    {
+        _btnConverter.BackColor = _btnConverter.Enabled ? AzulDestaque : _corBotaoDesativado;
+        _btnConverter.ForeColor = _btnConverter.Enabled ? Color.White : _corSecundaria;
+    }
 
     public JanelaPrincipal()
     {
@@ -126,8 +135,8 @@ internal sealed class JanelaPrincipal : Form
                                      + string.Join(" ", Conversor.Extensoes.Select(e => e.TrimStart('.')).Order()));
         _subtitulo.Margin = new Padding(3, 0, 3, 10);
 
-        _lista.Columns.Add("Arquivo", 260);
-        _lista.Columns.Add("Pasta", 230);
+        _lista.Columns.Add("Arquivo", 210);
+        _lista.Columns.Add("Pasta", 150);
         _lista.Columns.Add("Situação", 260);
 
         var painelPrevia = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
@@ -227,9 +236,38 @@ internal sealed class JanelaPrincipal : Form
     {
         if (_lista.Columns.Count < 3 || _lista.ClientSize.Width <= 0)
             return;
-        // Um pixel a menos que o espaço livre evita a barra de rolagem horizontal.
-        var resto = _lista.ClientSize.Width - _lista.Columns[0].Width - _lista.Columns[1].Width - 1;
-        _lista.Columns[2].Width = Math.Max(160, resto);
+        // Medido: se a barra vertical surge com as colunas ainda largas, o ListView liga a rolagem
+        // horizontal e não a desliga mais, mesmo estreitando a coluna depois. Por isso a largura da
+        // barra é descontada ANTES, assim que há mais itens do que cabem (chamado dentro do
+        // BeginUpdate ao adicionar). A folga de 2 pixels fica no cabeçalho, que tem tema escuro.
+        const int Folga = 2;
+        var barra = !BarraVerticalVisivel() && MaisItensDoQueCabem() ? SystemInformation.VerticalScrollBarWidth : 0;
+        var resto = _lista.ClientSize.Width - _lista.Columns[0].Width - _lista.Columns[1].Width - barra - Folga;
+        _lista.Columns[2].Width = Math.Max(120, resto);
+    }
+
+    private const int EstiloDaJanela = -16;          // GWL_STYLE
+    private const int ComBarraVertical = 0x00200000; // WS_VSCROLL
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLong(IntPtr hwnd, int indice);
+
+    private bool BarraVerticalVisivel() => (GetWindowLong(_lista.Handle, EstiloDaJanela) & ComBarraVertical) != 0;
+
+    /// <summary>As linhas passam da altura visível (então a barra vertical vai aparecer).</summary>
+    private bool MaisItensDoQueCabem()
+    {
+        if (_lista.Items.Count == 0 || _lista.TopItem is not { } primeira)
+            return false;
+        var linha = _lista.GetItemRect(primeira.Index);  // o topo da primeira linha visível = altura do cabeçalho
+        return linha.Height > 0 && _lista.Items.Count * linha.Height > _lista.ClientSize.Height - linha.Top;
+    }
+
+    /// <summary>Ajusta de novo depois que o ListView terminar o layout (barra vertical já decidida).</summary>
+    private void AjustarUltimaColunaDepois()
+    {
+        if (IsHandleCreated)
+            BeginInvoke(AjustarUltimaColuna);
     }
 
     // ---------------------------------------------------------------- tema
@@ -273,8 +311,8 @@ internal sealed class JanelaPrincipal : Form
         _status.ForeColor = _corSecundaria;
         _rotuloPrevia.ForeColor = _corSecundaria;
 
-        _btnConverter.BackColor = Color.FromArgb(0, 103, 192);
-        _btnConverter.ForeColor = Color.White;
+        _corBotaoDesativado = escuro ? Color.FromArgb(58, 58, 58) : Color.FromArgb(210, 210, 210);
+        PintarBotaoConverter();
         _btnConverter.FlatAppearance.BorderSize = 0;
         _btnConverter.FlatAppearance.MouseOverBackColor = Color.FromArgb(0, 90, 170);
 
@@ -324,7 +362,17 @@ internal sealed class JanelaPrincipal : Form
         var tema = escuro ? "DarkMode_Explorer" : "Explorer";
         _ = SetWindowTheme(_lista.Handle, tema, null);
         _ = SetWindowTheme(_previa.Handle, tema, null);
+        // O cabeçalho é desenhado por nós só até a última coluna; a sobra à direita é pintada
+        // pelo tema do próprio cabeçalho, que precisa ser escuro também.
+        var cabecalho = SendMessage(_lista.Handle, ObterCabecalho, IntPtr.Zero, IntPtr.Zero);
+        if (cabecalho != IntPtr.Zero)
+            _ = SetWindowTheme(cabecalho, escuro ? "DarkMode_ItemsView" : "ItemsView", null);
     }
+
+    private const int ObterCabecalho = 0x101F; // LVM_GETHEADER
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 
     private void DesenharCabecalho(object? sender, DrawListViewColumnHeaderEventArgs e)
     {
@@ -377,7 +425,7 @@ internal sealed class JanelaPrincipal : Form
 
             var msg = $"{adicionados} arquivo(s) adicionado(s)";
             if (ignorados > 0)
-                msg += $"; {ignorados} ignorado(s) (formato ainda não suportado na versão light)";
+                msg += $"; {ignorados} ignorado(s) (formato não suportado)";
             if (cortou)
                 msg += $". A pasta tem mais de {ArquivosMaximosPorVez:N0} arquivos: só os primeiros entraram na fila";
             Status(msg + ".");
@@ -446,8 +494,10 @@ internal sealed class JanelaPrincipal : Form
         }
         finally
         {
+            AjustarUltimaColuna(); // antes de redesenhar: a coluna já estreita quando a barra vertical surgir
             _lista.EndUpdate();
         }
+        AjustarUltimaColunaDepois();
         AtualizarBotoes();
         return n;
     }
@@ -488,6 +538,7 @@ internal sealed class JanelaPrincipal : Form
             _lista.Items.Remove(linha);
         }
         _lista.EndUpdate();
+        AjustarUltimaColunaDepois(); // sem a barra vertical, a coluna volta a ocupar o espaço
         DepoisDeMudarALista();
     }
 
@@ -802,6 +853,7 @@ internal sealed class JanelaPrincipal : Form
 
         _btnConverter.Text = _ocupado ? "Cancelar" : "Converter";
         _btnConverter.Enabled = _ocupado ? _cancelar is { IsCancellationRequested: false } : livre && temPendente;
+        PintarBotaoConverter();
         _btnArquivos.Enabled = _btnPasta.Enabled = !_ocupado;
         _btnRemover.Enabled = livre && _lista.SelectedItems.Count > 0;
         _btnLimpar.Enabled = livre && temItens;

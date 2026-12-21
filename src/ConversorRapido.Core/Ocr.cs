@@ -54,6 +54,6 @@ internal static class Ocr
         var titulo = $"# {Md.Escapar(Path.GetFileNameWithoutExtension(caminho))}\n\n";
         return linhas.Count == 0
             ? titulo + "*(nenhum texto encontrado na imagem)*\n"
-            : titulo + string.Join("\n", linhas) + "\n";
+            : titulo + string.Join("\n\n", linhas) + "\n"; // linha vazia: cada linha fica separada ao exibir
     }
 }

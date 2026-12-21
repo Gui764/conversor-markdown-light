@@ -334,10 +334,12 @@ public sealed class TestesConversores : IDisposable
 
         var r1 = await Conversor.ConverterAsync(arq, null);
         var r2 = await Conversor.ConverterAsync(arq, null);
+        var r3 = await Conversor.ConverterAsync(arq, null);
 
-        Assert.True(r1.Ok && r2.Ok);
+        Assert.True(r1.Ok && r2.Ok && r3.Ok);
         Assert.Equal(Caminho("ação.md"), r1.Destino);
-        Assert.Equal(Caminho("ação (2).md"), r2.Destino);
+        Assert.Equal(Caminho("ação (txt).md"), r2.Destino);
+        Assert.Equal(Caminho("ação (txt 2).md"), r3.Destino);
         Assert.Equal("olá\n", await File.ReadAllTextAsync(r1.Destino!));
         Assert.Empty(Directory.GetFiles(_pasta, "*.tmp"));
     }
