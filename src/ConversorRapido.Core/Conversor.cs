@@ -349,6 +349,15 @@ internal static class Pacote
     /// acima disso o SDK, que monta tudo na memória, passaria de 1 GB.
     /// </summary>
     public const int ElementosMaximos = 3_000_000;
+
+    /// <summary>
+    /// Elementos numa só linha de planilha (ou string compartilhada). O Excel tem no máximo 16.384
+    /// colunas, com poucos elementos por célula: nenhuma planilha legítima chega perto disso.
+    /// </summary>
+    public const int ElementosPorLinha = 100_000;
+
+    /// <summary>Teto total das partes lidas em fluxo, só contra uso absurdo de CPU.</summary>
+    public const long ElementosEmFluxoMaximos = 100_000_000;
     private const long RazaoMaxima = 1000;
     private const long TamanhoParaChecarRazao = 10 * Conversor.Megabyte;
     private static readonly byte[] AssinaturaOle = [0xD0, 0xCF, 0x11, 0xE0];
@@ -403,8 +412,9 @@ internal static class Pacote
     }
 
     /// <summary>
-    /// As planilhas são lidas em fluxo (OpenXmlReader), sem montar a árvore na memória: para elas
-    /// valem só o limite de bytes e o de profundidade. Contar elementos recusaria planilhas legítimas.
+    /// As planilhas são lidas em fluxo, mas uma linha (ou string compartilhada) por vez vira árvore na
+    /// memória. Para elas o teto vale por linha (ElementosPorLinha), não para o arquivo todo: o total
+    /// recusaria planilhas legítimas, e sem teto por linha uma única linha gigante esgota a memória.
     /// </summary>
     private static bool LidaEmFluxo(ZipArchiveEntry e) =>
         e.FullName.StartsWith("xl/worksheets/", StringComparison.OrdinalIgnoreCase)
@@ -430,15 +440,29 @@ internal static class Pacote
         try
         {
             using var leitor = XmlReader.Create(new FluxoLimitado(entrada.Open(), orcamento, limite), config);
+            long naLinha = 0, emFluxo = 0;
             while (leitor.Read())
             {
                 if (leitor.NodeType != XmlNodeType.Element)
                     continue;
                 if (leitor.Depth > ProfundidadeMaxima)
                     throw new ConversaoException("a estrutura do arquivo é profunda demais para ler com segurança.");
-                if (contarElementos && ++orcamento.Elementos > ElementosMaximos)
+                if (contarElementos)
+                {
+                    if (++orcamento.Elementos > ElementosMaximos)
+                        throw new ConversaoException(
+                            $"o documento é grande demais para a versão light (mais de {ElementosMaximos:N0} elementos).");
+                    continue;
+                }
+                // Planilha: <worksheet>(0) <sheetData>(1) <row>(2). Strings: <sst>(0) <si>(1).
+                // Cada elemento nesses níveis começa uma unidade nova, que é o que vira árvore.
+                if (leitor.Depth <= 2)
+                    naLinha = 0;
+                if (++naLinha > ElementosPorLinha)
                     throw new ConversaoException(
-                        $"o documento é grande demais para a versão light (mais de {ElementosMaximos:N0} elementos).");
+                        $"uma linha da planilha tem mais de {ElementosPorLinha:N0} elementos; o arquivo parece adulterado.");
+                if (++emFluxo > ElementosEmFluxoMaximos)
+                    throw new ConversaoException("a planilha é grande demais para a versão light.");
             }
         }
         catch (XmlException e)
@@ -503,8 +527,25 @@ internal static class Md
             throw SaidaGrandeDemais();
     }
 
-    public static string Celula(string? s) =>
-        (s ?? "").Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Replace("|", "\\|").Trim();
+    /// <summary>
+    /// Texto de célula numa linha só, com "|" escapado. Um "|" que já vem escapado (precedido por
+    /// número ímpar de "\", caso do texto que passou por <see cref="Escapar"/>) não é escapado de novo:
+    /// "\\|" quebraria a tabela.
+    /// </summary>
+    public static string Celula(string? s)
+    {
+        var texto = (s ?? "").Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
+        var sb = new StringBuilder(texto.Length + 8);
+        var barras = 0;
+        foreach (var c in texto)
+        {
+            if (c == '|' && barras % 2 == 0)
+                sb.Append('\\');
+            barras = c == '\\' ? barras + 1 : 0;
+            sb.Append(c);
+        }
+        return sb.ToString().Trim();
+    }
 
     /// <summary>
     /// Escapa o que o Markdown interpretaria: "2*3*4" não vira itálico e "- item" num parágrafo

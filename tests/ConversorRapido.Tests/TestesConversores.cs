@@ -649,6 +649,59 @@ public sealed class TestesConversores : IDisposable
         Assert.Contains("| antes texto interno depois | x |", md);
     }
 
+    [Theory]
+    [InlineData("A|B", "A\\|B")]       // texto cru: escapa
+    [InlineData("A\\|B", "A\\|B")]     // já escapado (veio de Escapar): não escapa de novo
+    [InlineData("A\\\\|B", "A\\\\\\|B")] // "\\" é barra literal: o "|" seguinte ainda precisa de escape
+    public void Celula_nao_escapa_barra_vertical_duas_vezes(string entrada, string esperado) =>
+        Assert.Equal(esperado, ConversorRapido.Core.Md.Celula(entrada));
+
+    [Fact]
+    public async Task Word_celula_com_barra_vertical_nao_quebra_tabela()
+    {
+        var arq = Caminho("barra.docx");
+        W.TableCell C(string t) => new(new W.Paragraph(new W.Run(new W.Text(t))));
+        using (var doc = WordprocessingDocument.Create(arq, WordprocessingDocumentType.Document))
+            doc.AddMainDocumentPart().Document = new W.Document(new W.Body(new W.Table(
+                new W.TableRow(C("H1"), C("H2")), new W.TableRow(C("A|B"), C("x")))));
+
+        var md = await Md(arq);
+
+        Assert.Contains("| A\\|B | x |", md);
+    }
+
+    [Fact]
+    public void Planilha_com_linha_gigante_e_recusada_sem_gastar_memoria()
+    {
+        var arq = Caminho("linha_gigante.xlsx");
+        using (var doc = SpreadsheetDocument.Create(arq, SpreadsheetDocumentType.Workbook))
+        {
+            var livro = doc.AddWorkbookPart();
+            livro.Workbook = new S.Workbook();
+            var folha = livro.AddNewPart<WorksheetPart>();
+            using (var w = OpenXmlWriter.Create(folha))
+            {
+                w.WriteStartElement(new S.Worksheet());
+                w.WriteStartElement(new S.SheetData());
+                w.WriteStartElement(new S.Row());
+                for (var i = 0; i < 60_000; i++) // 60 mil células x 2 elementos > 100 mil numa linha
+                {
+                    w.WriteStartElement(new S.Cell());
+                    w.WriteElement(new S.CellValue("1"));
+                    w.WriteEndElement();
+                }
+                w.WriteEndElement();
+                w.WriteEndElement();
+                w.WriteEndElement();
+            }
+            livro.Workbook.AppendChild(new S.Sheets(new S.Sheet { Id = livro.GetIdOfPart(folha), SheetId = 1, Name = "A" }));
+        }
+
+        var erro = Assert.Throws<ConversaoException>(() => Pacote.Validar(arq, CancellationToken.None));
+
+        Assert.Contains("mais de 100.000 elementos", erro.Message);
+    }
+
     [Fact]
     public async Task Html_link_javascript_vira_texto_simples()
     {
