@@ -69,16 +69,20 @@ O programa usa o mesmo modo do Windows, claro ou escuro, e acompanha a troca se 
 | Tipo | Extensões | Como fica o .md |
 | --- | --- | --- |
 | Word | .docx | Títulos, listas, negrito, itálico, links e tabelas |
-| Excel | .xlsx | Uma tabela por aba, com o nome da aba como título; datas no formato 2026-12-22 |
+| Excel | .xlsx, .xls | Uma tabela por aba, com o nome da aba como título; datas no formato 2026-12-22 |
 | PowerPoint | .pptx | Um bloco por slide, com o título, os textos, as tabelas e as notas |
 | PDF | .pdf | O texto de cada página na ordem de leitura. Páginas digitalizadas passam pelo OCR |
 | Web | .html, .htm | Títulos, listas, links e tabelas; scripts e estilos são removidos |
 | Dados | .csv | Uma tabela Markdown |
 | Dados | .json, .xml | O conteúdo num bloco de código (o JSON é reformatado com recuo) |
 | Texto | .txt, .log | O próprio texto |
+| Notebook | .ipynb | Células de texto como estão e células de código em blocos; as saídas das células ficam de fora |
+| Livro digital | .epub | Título, autor e idioma no topo, depois os capítulos na ordem de leitura |
+| E-mail do Outlook | .msg | Assunto como título, uma tabela com De, Para, Cc e Data, o corpo da mensagem e a lista de anexos (que não são convertidos) |
+| Compactado | .zip | Cada arquivo de dentro convertido, com o caminho como título; os não suportados são listados no fim |
 | Imagens | .png, .jpg, .jpeg, .bmp, .gif, .tif, .tiff | O texto lido pelo OCR |
 
-Ainda não suportados: áudio, `.doc`/`.xls` antigos, `.msg` do Outlook, `.epub`, `.zip` e `.ipynb`. Para esses formatos, use o [Conversor Markdown](https://github.com/Gui764/conversor-markdown).
+Ainda não suportados: áudio (use o [Conversor Markdown](https://github.com/Gui764/conversor-markdown)) e o `.doc` antigo do Word (abra no Word e salve como `.docx`).
 
 ### OCR de imagens e PDFs digitalizados
 
@@ -105,8 +109,10 @@ O programa grava os `.md` na pasta de saída (criando-a, se precisar) e um `rela
 ## Limites
 
 - Arquivos de até 300 MB; formatos de texto (HTML, CSV, JSON, XML, TXT), até 50 MB.
-- Documentos do Office protegidos por senha ou no formato antigo (`.doc`, `.xls`, `.ppt`) dão erro.
+- Documentos no formato antigo do Word e do PowerPoint (`.doc`, `.ppt`) dão erro.
 - Uma pasta adiciona no máximo 20.000 arquivos de uma vez.
+- Num `.zip`, são convertidos no máximo 1.000 arquivos e 300 MB descompactados. Um `.zip` dentro de outro não é aberto, e entradas com caminho suspeito (`..\`) são só listadas.
+- Planilhas `.xls` e documentos do Office protegidos por senha dão erro.
 
 ## Problemas comuns
 

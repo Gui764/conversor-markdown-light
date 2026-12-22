@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Precisa de um formato que a versão light não converte?
+  - name: Precisa transcrever áudio?
     url: https://github.com/Gui764/conversor-markdown
-    about: Áudio, .doc/.xls antigos, .msg, .epub, .zip e .ipynb são convertidos pelo Conversor Markdown, a versão completa em Python.
+    about: A transcrição de áudio fica só no Conversor Markdown, a versão completa em Python, porque usa a internet.

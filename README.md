@@ -5,7 +5,7 @@
 <h1 align="center">Conversor Markdown Light</h1>
 
 <p align="center">
-  Converta Word, Excel, PowerPoint, PDF (inclusive digitalizado), HTML e imagens em Markdown, no Windows, num único <code>.exe</code> que abre em menos de 1 segundo.
+  Converta Word, Excel, PowerPoint, PDF (inclusive digitalizado), e-mails do Outlook, livros EPUB, notebooks, arquivos .zip, HTML e imagens em Markdown, no Windows, num único <code>.exe</code> que abre em menos de 1 segundo.
 </p>
 
 <p align="center">
@@ -56,9 +56,9 @@ Também há um `.zip` com o mesmo `.exe`, a licença, o guia e as licenças das 
 | Tamanho do `.exe` | ~120 MB | ~51 MB |
 | Abrir a janela | ~7 s | menos de 1 s |
 | Converter 17 arquivos de exemplo | 6,4 s | 1,3 s |
-| Formatos | todos os do MarkItDown, inclusive áudio, `.epub`, `.zip` e `.msg` | os principais (tabela abaixo) |
+| Formatos | todos os do MarkItDown, inclusive áudio | todos os da versão completa, menos áudio (tabela abaixo) |
 
-Precisa de áudio, `.doc`/`.xls` antigos, e-mails do Outlook, `.epub`, `.zip` ou `.ipynb`? Use o [**Conversor Markdown**](https://github.com/Gui764/conversor-markdown/releases/latest).
+Precisa transcrever áudio? Use o [**Conversor Markdown**](https://github.com/Gui764/conversor-markdown/releases/latest).
 
 ## Como usar
 
@@ -81,11 +81,14 @@ Grava os `.md` e um `relatorio.txt` na pasta de saída, sem sobrescrever nada. O
 
 | Tipo | Extensões |
 |---|---|
-| Documentos | `.docx`, `.pptx`, `.pdf` |
-| Planilhas e dados | `.xlsx`, `.csv`, `.json`, `.xml` |
-| Web e texto | `.html`, `.htm`, `.txt`, `.log` |
+| Documentos | `.docx`, `.pptx`, `.pdf`, `.epub` |
+| Planilhas e dados | `.xlsx`, `.xls`, `.csv`, `.json`, `.xml` |
+| Web e texto | `.html`, `.htm`, `.txt`, `.log`, `.ipynb` |
+| E-mail e pacotes | `.msg` (Outlook), `.zip` (converte cada arquivo de dentro) |
 | Imagens (OCR) | `.png`, `.jpg`, `.jpeg`, `.bmp`, `.gif`, `.tif`, `.tiff` |
 | PDF digitalizado (OCR) | páginas sem texto selecionável são desenhadas a 300 dpi e passam pelo OCR; cada página ganha um título `## Página N` |
+
+O `.doc` antigo do Word (97–2003) não é convertido; abra-o no Word e salve como `.docx`.
 
 O OCR lê bem texto impresso; letra de mão e fórmulas, não. Ele usa os idiomas instalados no Windows.
 
@@ -131,6 +134,7 @@ O resultado fica em `dist\ConversorMarkdownLight.exe`. Ao publicar uma tag `vX.Y
 │   └── ConversorRapido.Core/     # conversão, sem dependência da interface
 │       ├── Conversor.cs          # tabela de formatos, limites e gravação segura
 │       ├── Conversores.cs        # Word, Excel, PowerPoint, PDF, HTML, CSV, JSON, XML e texto
+│       ├── Conversores2.cs       # notebook, EPUB, .zip, e-mail do Outlook e Excel antigo
 │       └── Ocr.cs                # OCR do Windows para imagens e PDFs digitalizados
 ├── tests/ConversorRapido.Tests/  # testes automáticos (xUnit)
 ├── assets/                       # ícone
@@ -146,7 +150,7 @@ Sugestões e correções são bem-vindas. Leia o [guia de contribuição](CONTRI
 ## Créditos
 
 - Desenvolvido por **Guilherme**, com o **[Claude Code](https://claude.com/claude-code)** (Anthropic).
-- Bibliotecas: [Open XML SDK](https://github.com/dotnet/Open-XML-SDK) (Microsoft), [PdfPig](https://github.com/UglyToad/PdfPig), [ReverseMarkdown](https://github.com/mysticmind/reversemarkdown-net) e [AngleSharp](https://github.com/AngleSharp/AngleSharp). OCR pelo motor do próprio Windows (`Windows.Media.Ocr`).
+- Bibliotecas: [Open XML SDK](https://github.com/dotnet/Open-XML-SDK) (Microsoft), [PdfPig](https://github.com/UglyToad/PdfPig), [ReverseMarkdown](https://github.com/mysticmind/reversemarkdown-net), [AngleSharp](https://github.com/AngleSharp/AngleSharp), [ExcelDataReader](https://github.com/ExcelDataReader/ExcelDataReader) e [OpenMcdf](https://github.com/ironfede/openmcdf). OCR pelo motor do próprio Windows (`Windows.Media.Ocr`).
 - Lista completa de componentes e licenças: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Licença

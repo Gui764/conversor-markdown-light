@@ -689,9 +689,11 @@ internal static partial class Html
         "p", "li", "dt", "dd", "td", "th", "tr", "option", "!doctype",
     };
 
-    public static string Converter(string caminho, CancellationToken ct)
+    public static string Converter(string caminho, CancellationToken ct) => ConverterTexto(Arquivos.LerTexto(caminho), ct);
+
+    /// <summary>Converte HTML já lido (capítulo de EPUB, corpo de e-mail), com as mesmas proteções.</summary>
+    public static string ConverterTexto(string html, CancellationToken ct)
     {
-        var html = Arquivos.LerTexto(caminho);
         foreach (var regex in SemConteudo.Concat(HrefPerigoso))
         {
             ct.ThrowIfCancellationRequested();
