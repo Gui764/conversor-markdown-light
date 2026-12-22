@@ -29,7 +29,7 @@ internal static class Program
     }
 
     /// <summary>
-    /// Uso sem janela: <c>ConversorRapido.exe --converter &lt;pasta-de-saída&gt; &lt;arquivos…&gt;</c>.
+    /// Uso sem janela: <c>ConversorMarkdownLight.exe --converter &lt;pasta-de-saída&gt; &lt;arquivos…&gt;</c>.
     /// Grava os .md e um relatorio.txt na pasta de saída. Devolve 0 se tudo converteu, 1 se houve erro,
     /// 2 se os argumentos estão errados.
     /// </summary>
@@ -38,7 +38,7 @@ internal static class Program
     private const int CodigoUsoErrado = 2;
 
     private const string Uso =
-        "Uso sem janela:\n\n  ConversorRapido.exe --converter <pasta-de-saída> <arquivo1> <arquivo2> ...\n\n"
+        "Uso sem janela:\n\n  ConversorMarkdownLight.exe --converter <pasta-de-saída> <arquivo1> <arquivo2> ...\n\n"
         + "Grava os .md e um relatorio.txt na pasta de saída (sem sobrescrever nada).\n"
         + "Código de saída: 0 = tudo convertido, 1 = algum erro, 2 = uso incorreto.";
 
@@ -60,12 +60,12 @@ internal static class Program
             return CodigoUsoErrado;
         }
         ApplicationConfiguration.Initialize();
-        MessageBox.Show(texto, "Conversor Rápido", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show(texto, "Conversor Markdown Light", MessageBoxButtons.OK, MessageBoxIcon.Information);
         return CodigoUsoErrado;
     }
 
     /// <summary>
-    /// Uso sem janela: <c>ConversorRapido.exe --converter &lt;pasta-de-saída&gt; &lt;arquivos…&gt;</c>.
+    /// Uso sem janela: <c>ConversorMarkdownLight.exe --converter &lt;pasta-de-saída&gt; &lt;arquivos…&gt;</c>.
     /// Cada arquivo é isolado: um erro inesperado num deles vai para o relatório e o lote continua.
     /// </summary>
     private static int ModoLinhaDeComando(string[] args)
@@ -126,7 +126,7 @@ internal static class Program
         return falhas == 0 ? CodigoOk : CodigoComErros;
     }
 
-    /// <summary>Acrescenta o erro em %APPDATA%\ConversorRapido\erros.log (melhor esforço).</summary>
+    /// <summary>Acrescenta o erro em %APPDATA%\ConversorMarkdownLight\erros.log (melhor esforço).</summary>
     internal static void RegistrarErro(Exception ex)
     {
         try
@@ -151,6 +151,6 @@ internal static class Program
             $"Aconteceu um erro inesperado:\n\n{(string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message)}"
             + "\n\nOs detalhes foram salvos em:\n"
             + Path.Combine(Configuracao.Pasta, "erros.log"),
-            "Conversor Rápido", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            "Conversor Markdown Light", MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 }

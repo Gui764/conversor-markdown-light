@@ -2,16 +2,20 @@ using System.Text.Json;
 
 namespace ConversorRapido;
 
-/// <summary>Preferências salvas em %APPDATA%\ConversorRapido\config.json.</summary>
+/// <summary>Preferências salvas em %APPDATA%\ConversorMarkdownLight\config.json.</summary>
 internal sealed class Configuracao
 {
     public bool UsarPasta { get; set; }
     public string PastaSaida { get; set; } = "";
 
     public static string Pasta { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ConversorRapido");
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ConversorMarkdownLight");
 
     private static string Arquivo => Path.Combine(Pasta, "config.json");
+
+    /// <summary>Onde o programa guardava a configuração quando se chamava "Conversor Rápido".</summary>
+    private static string ArquivoAntigo => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ConversorRapido", "config.json");
 
     /// <summary>Lê a configuração; campo ausente, de tipo errado ou arquivo estragado vira o padrão.</summary>
     public static Configuracao Carregar()
@@ -19,7 +23,9 @@ internal sealed class Configuracao
         var config = new Configuracao();
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(Arquivo));
+            // Sem configuração no nome novo: aproveita a do nome antigo, se houver.
+            var origem = File.Exists(Arquivo) || !File.Exists(ArquivoAntigo) ? Arquivo : ArquivoAntigo;
+            using var doc = JsonDocument.Parse(File.ReadAllText(origem));
             var raiz = doc.RootElement;
             if (raiz.ValueKind != JsonValueKind.Object)
                 return config;

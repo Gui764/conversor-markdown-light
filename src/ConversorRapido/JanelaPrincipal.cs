@@ -36,7 +36,7 @@ internal sealed class JanelaPrincipal : Form
     private int _lendoPastas;
     private string? _ultimoMd;
 
-    private readonly Label _titulo = new() { Text = "Conversor Rápido", AutoSize = true, Margin = new Padding(0) };
+    private readonly Label _titulo = new() { Text = "Conversor Markdown Light", AutoSize = true, Margin = new Padding(0) };
     private readonly Label _versao = new() { AutoSize = true, Margin = new Padding(0, 13, 0, 0) };
     private readonly Label _subtitulo = new() { AutoSize = true, Margin = new Padding(12, 12, 0, 0) };
     private readonly ListView _lista = new()
@@ -198,7 +198,7 @@ internal sealed class JanelaPrincipal : Form
 
     public JanelaPrincipal()
     {
-        Text = "Conversor Rápido";
+        Text = "Conversor Markdown Light";
         Font = new Font("Segoe UI", 10f);
         using (var icone = typeof(JanelaPrincipal).Assembly.GetManifestResourceStream("icone.ico"))
             if (icone is not null)
