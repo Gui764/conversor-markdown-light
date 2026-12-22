@@ -9,3 +9,9 @@
 *.png binary
 *.ico binary
 *.exe binary
+
+# Exemplos binários dos testes
+*.xls binary
+*.msg binary
+*.epub binary
+*.zip binary

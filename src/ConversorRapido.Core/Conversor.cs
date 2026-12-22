@@ -55,6 +55,7 @@ public static partial class Conversor
     {
         [".docx"] = Sincrono(Word.Converter),
         [".xlsx"] = Sincrono(Excel.Converter),
+        [".xls"] = Sincrono(ExcelAntigo.Converter),
         [".pptx"] = Sincrono(PowerPoint.Converter),
         [".pdf"] = Pdf.ConverterAsync,
         [".html"] = Sincrono(Html.Converter),
@@ -64,6 +65,10 @@ public static partial class Conversor
         [".xml"] = Sincrono((c, _) => Texto.ConverterCodigo(c, "xml")),
         [".txt"] = Sincrono(Texto.Converter),
         [".log"] = Sincrono(Texto.Converter),
+        [".ipynb"] = Sincrono(Notebook.Converter),
+        [".epub"] = Sincrono(Epub.Converter),
+        [".msg"] = Sincrono(Email.Converter),
+        [".zip"] = Compactado.ConverterAsync,
         [".png"] = Ocr.ConverterAsync,
         [".jpg"] = Ocr.ConverterAsync,
         [".jpeg"] = Ocr.ConverterAsync,
@@ -74,7 +79,7 @@ public static partial class Conversor
     };
 
     private static readonly HashSet<string> FormatosDeTexto =
-        new(StringComparer.OrdinalIgnoreCase) { ".html", ".htm", ".csv", ".json", ".xml", ".txt", ".log" };
+        new(StringComparer.OrdinalIgnoreCase) { ".html", ".htm", ".csv", ".json", ".xml", ".txt", ".log", ".ipynb" };
 
     /// <summary>Extensões aceitas pela versão light (com o ponto, em minúsculas).</summary>
     public static IReadOnlyCollection<string> Extensoes => Tabela.Keys;
@@ -273,9 +278,12 @@ internal static class Arquivos
 
     /// <summary>Lê texto em UTF-8 (com ou sem BOM), UTF-16 (com ou sem BOM) ou, se falhar, Windows-1252.</summary>
     /// <exception cref="ConversaoException">O conteúdo não parece texto.</exception>
-    public static string LerTexto(string caminho)
+    public static string LerTexto(string caminho) => DecodificarTexto(File.ReadAllBytes(caminho));
+
+    /// <summary>Mesma detecção de <see cref="LerTexto"/>, para bytes que não vêm de um arquivo (ex.: dentro de um zip).</summary>
+    /// <exception cref="ConversaoException">O conteúdo não parece texto.</exception>
+    public static string DecodificarTexto(byte[] bytes)
     {
-        var bytes = File.ReadAllBytes(caminho);
         var span = bytes.AsSpan();
         string texto;
         if (span.StartsWith(new byte[] { 0xEF, 0xBB, 0xBF }))
@@ -380,7 +388,9 @@ internal static class Pacote
         Span<byte> cabecalho = stackalloc byte[4];
         if (arquivo.ReadAtLeast(cabecalho, 4, throwOnEndOfStream: false) == 4 && cabecalho.SequenceEqual(AssinaturaOle))
             throw new ConversaoException(
-                "o arquivo está protegido por senha ou é do Office antigo (.doc/.xls/.ppt), que a versão light ainda não lê.");
+                Path.GetExtension(caminho).Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+                    ? "o arquivo está protegido por senha ou é um .xls com a extensão trocada (renomeie para .xls)."
+                    : "o arquivo está protegido por senha ou é do Office antigo (.doc/.ppt), que a versão light ainda não lê.");
         arquivo.Position = 0;
 
         ZipArchive zip;
@@ -399,20 +409,8 @@ internal static class Pacote
             if (xmls.Count == 0)
                 throw new ConversaoException("o arquivo parece corrompido (pacote do Office sem conteúdo).");
 
-            long declarado = 0;
-            foreach (var entrada in xmls)
-            {
-                declarado += entrada.Length;
-                if (declarado > limite)
-                    throw Grande(limite);
-            }
             // Só as partes XML importam: imagens e anexos (um BMP em branco comprime >1000:1) nem são lidos.
-            foreach (var entrada in xmls)
-            {
-                if (entrada.Length > TamanhoParaChecarRazao
-                    && entrada.Length / Math.Max(1, entrada.CompressedLength) > RazaoMaxima)
-                    throw Grande(limite);
-            }
+            ChecarZip(xmls, limite);
 
             var emFluxo = PartesLidasEmFluxo(zip, caminho, limite);
             var orcamento = new Orcamento(limite);
@@ -533,7 +531,53 @@ internal static class Pacote
         e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
         || e.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase);
 
-    private static ConversaoException Grande(long limite) =>
+    /// <summary>
+    /// Recusa "zip bombs" antes de descompactar: soma dos tamanhos declarados e razão de compressão
+    /// das entradas grandes. O tamanho declarado pode mentir; quem lê ainda limita os bytes reais
+    /// (<see cref="LerLimitado"/>).
+    /// </summary>
+    /// <exception cref="ConversaoException">O conteúdo passa de <paramref name="limite"/>.</exception>
+    public static void ChecarZip(IEnumerable<ZipArchiveEntry> entradas, long limite)
+    {
+        long declarado = 0;
+        foreach (var entrada in entradas)
+        {
+            declarado += entrada.Length;
+            if (declarado > limite
+                || (entrada.Length > TamanhoParaChecarRazao
+                    && entrada.Length / Math.Max(1, entrada.CompressedLength) > RazaoMaxima))
+                throw Grande(limite);
+        }
+    }
+
+    /// <summary>Lê uma entrada do zip parando em <paramref name="maximo"/> bytes reais, mesmo se o cabeçalho mentir.</summary>
+    /// <exception cref="ConversaoException">A entrada descompactada passa de <paramref name="maximo"/>.</exception>
+    public static byte[] LerLimitado(ZipArchiveEntry entrada, long maximo)
+    {
+        using var origem = entrada.Open();
+        using var destino = new MemoryStream();
+        CopiarLimitado(origem, destino, maximo);
+        return destino.ToArray();
+    }
+
+    /// <summary>Copia no máximo <paramref name="maximo"/> bytes; passou disso, é "zip bomb".</summary>
+    public static long CopiarLimitado(Stream origem, Stream destino, long maximo, CancellationToken ct = default)
+    {
+        var buffer = new byte[81920];
+        long total = 0;
+        int lidos;
+        while ((lidos = origem.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            total += lidos;
+            if (total > maximo)
+                throw Grande(maximo);
+            destino.Write(buffer, 0, lidos);
+        }
+        return total;
+    }
+
+    internal static ConversaoException Grande(long limite) =>
         new($"o conteúdo descompactado passa de {limite / Conversor.Megabyte} MB (possível \"zip bomb\").");
 
     /// <param name="nivelDaUnidade">

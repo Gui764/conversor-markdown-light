@@ -11,6 +11,8 @@ licença do seu autor; o texto completo de cada licença está no link indicado.
 | PdfPig | 0.1.16 | Apache 2.0 | https://github.com/UglyToad/PdfPig |
 | ReverseMarkdown | 6.5.1 | MIT | https://github.com/mysticmind/reversemarkdown-net |
 | AngleSharp | 1.11.2 | MIT | https://github.com/AngleSharp/AngleSharp |
+| ExcelDataReader | 3.9.0 | MIT | https://github.com/ExcelDataReader/ExcelDataReader |
+| OpenMcdf | 3.4.0 | MPL 2.0 | https://github.com/ironfede/openmcdf |
 
 O OCR usa o motor do próprio Windows (`Windows.Media.Ocr`), que não é distribuído com o programa.
 
@@ -19,6 +21,12 @@ O OCR usa o motor do próprio Windows (`Windows.Media.Ocr`), que não é distrib
 O PdfPig é distribuído sob a Apache License, Version 2.0. Você pode obter uma cópia da licença em
 https://www.apache.org/licenses/LICENSE-2.0. O software é fornecido "COMO ESTÁ", sem garantias ou
 condições de qualquer tipo. O PdfPig foi usado sem modificações.
+
+## Mozilla Public License 2.0 (OpenMcdf)
+
+O OpenMcdf, usado para ler os e-mails do Outlook (`.msg`), é distribuído sob a Mozilla Public License,
+Version 2.0. Você pode obter uma cópia da licença em https://mozilla.org/MPL/2.0/. O código-fonte do
+OpenMcdf está disponível em https://github.com/ironfede/openmcdf; ele foi usado sem modificações.
 
 ## MIT License (demais bibliotecas)
 
