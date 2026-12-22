@@ -576,7 +576,7 @@ internal sealed class JanelaPrincipal : Form
             if (ignorados > 0)
                 msg += $"; {ignorados} ignorado(s) (formato não suportado)";
             if (cortou)
-                msg += $". A pasta tem mais de {ArquivosMaximosPorVez:N0} arquivos: só os primeiros entraram na fila";
+                msg += $". A pasta tem mais de {Numeros.Milhares(ArquivosMaximosPorVez)} arquivos: só os primeiros entraram na fila";
             Status(msg + ".");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException

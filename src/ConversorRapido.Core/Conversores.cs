@@ -419,7 +419,7 @@ internal static class Excel
             leitura.Celulas += largura;
             if (leitura.Celulas > CelulasMaximas)
                 throw new ConversaoException(
-                    $"a planilha é grande demais para a versão light (mais de {CelulasMaximas:N0} células).");
+                    $"a planilha é grande demais para a versão light (mais de {Numeros.Milhares(CelulasMaximas)} células).");
             var valores = new string[largura];
             Array.Fill(valores, "");
             foreach (var (coluna, valor) in porColuna)

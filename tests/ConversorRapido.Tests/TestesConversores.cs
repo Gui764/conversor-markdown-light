@@ -271,12 +271,27 @@ public sealed class TestesConversores : IDisposable
     }
 
     [Fact]
+    public void Numeros_nas_mensagens_saem_no_formato_brasileiro_em_qualquer_idioma_do_windows()
+    {
+        var original = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("en-US");
+            Assert.Equal("3.000.000", Numeros.Milhares(3_000_000));
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = original;
+        }
+    }
+
+    [Fact]
     public async Task Pagina_curta_de_verdade_nao_some_quando_o_ocr_nao_acha_nada()
     {
         var arq = Caminho("curta.pdf");
         var construtor = new PdfDocumentBuilder();
         var fonte = construtor.AddStandard14Font(Standard14Font.Helvetica);
-        construtor.AddPage(PageSize.A4).AddText("Fim", 4, new PdfPoint(25, 700), fonte); // pequeno demais para o OCR
+        construtor.AddPage(PageSize.A4).AddText("Fim", 1, new PdfPoint(25, 700), fonte); // pequeno demais para o OCR em qualquer idioma
         await File.WriteAllBytesAsync(arq, construtor.Build());
 
         Assert.Contains("Fim", await Md(arq));

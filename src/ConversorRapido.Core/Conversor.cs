@@ -1,9 +1,21 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 
 namespace ConversorRapido.Core;
+
+/// <summary>
+/// Números nas mensagens: sempre no formato brasileiro (100.000), mesmo num Windows em outro idioma,
+/// porque o texto das mensagens é em português.
+/// </summary>
+public static class Numeros
+{
+    private static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
+
+    public static string Milhares(long numero) => numero.ToString("N0", PtBr);
+}
 
 /// <summary>Resultado da conversão de um arquivo: o .md gravado ou a mensagem de erro.</summary>
 public sealed record Resultado(string Origem, string? Destino, string? Erro)
@@ -552,7 +564,7 @@ internal static class Pacote
                 {
                     if (++orcamento.Elementos > ElementosMaximos)
                         throw new ConversaoException(
-                            $"o documento é grande demais para a versão light (mais de {ElementosMaximos:N0} elementos).");
+                            $"o documento é grande demais para a versão light (mais de {Numeros.Milhares(ElementosMaximos)} elementos).");
                     continue;
                 }
                 // Planilha: <worksheet>(0) <sheetData>(1) <row>(2). Strings: <sst>(0) <si>(1).
@@ -561,7 +573,7 @@ internal static class Pacote
                     naLinha = 0;
                 if (++naLinha > ElementosPorLinha)
                     throw new ConversaoException(
-                        $"uma linha da planilha tem mais de {ElementosPorLinha:N0} elementos; o arquivo parece adulterado.");
+                        $"uma linha da planilha tem mais de {Numeros.Milhares(ElementosPorLinha)} elementos; o arquivo parece adulterado.");
                 if (++emFluxo > ElementosEmFluxoMaximos)
                     throw new ConversaoException("a planilha é grande demais para a versão light.");
             }
