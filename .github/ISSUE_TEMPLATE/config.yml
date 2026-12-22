@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Precisa de um formato que a versão light não converte?
+    url: https://github.com/Gui764/conversor-markdown
+    about: Áudio, .doc/.xls antigos, .msg, .epub, .zip e .ipynb são convertidos pelo Conversor Markdown, a versão completa em Python.

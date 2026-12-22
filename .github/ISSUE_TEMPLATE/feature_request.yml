@@ -1,0 +1,21 @@
+name: Sugerir uma ideia
+description: Proponha um recurso novo ou uma melhoria
+labels: [melhoria]
+body:
+  - type: textarea
+    id: problema
+    attributes:
+      label: Que problema a ideia resolve?
+      placeholder: Sempre que converto vários PDFs, preciso...
+    validations:
+      required: true
+  - type: textarea
+    id: solucao
+    attributes:
+      label: Como você imagina a solução?
+    validations:
+      required: true
+  - type: textarea
+    id: alternativas
+    attributes:
+      label: Alternativas que você considerou

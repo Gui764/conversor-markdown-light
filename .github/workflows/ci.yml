@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  testes:
+    name: Compilar e testar
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restaurar dependências
+        run: dotnet restore
+
+      - name: Compilar (avisos viram erro)
+        run: dotnet build --no-restore -c Release
+
+      - name: Testes (xUnit)
+        run: dotnet test --no-build -c Release --logger "console;verbosity=normal"
+
+      - name: Conferir a formatação
+        run: dotnet format --verify-no-changes --no-restore

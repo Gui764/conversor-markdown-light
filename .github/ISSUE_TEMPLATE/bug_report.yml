@@ -1,0 +1,52 @@
+name: Relatar um problema
+description: Algo não funcionou como esperado
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Obrigado por relatar! Não anexe arquivos com informações pessoais ou confidenciais.
+        Para falhas de segurança, use a aba **Security** em vez de uma issue pública.
+  - type: textarea
+    id: descricao
+    attributes:
+      label: O que aconteceu?
+      description: Descreva o problema e o que você esperava que acontecesse.
+    validations:
+      required: true
+  - type: textarea
+    id: passos
+    attributes:
+      label: Passos para reproduzir
+      placeholder: |
+        1. Abri o programa
+        2. Arrastei um arquivo .pdf
+        3. Cliquei em Converter e apareceu "✕  Erro"
+    validations:
+      required: true
+  - type: input
+    id: formato
+    attributes:
+      label: Tipo de arquivo
+      placeholder: ".pdf, .docx, .png..."
+  - type: input
+    id: versao
+    attributes:
+      label: Versão do programa
+      description: Aparece no topo da janela, ao lado do nome.
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows
+      options: [Windows 11, Windows 10]
+    validations:
+      required: true
+  - type: textarea
+    id: erro
+    attributes:
+      label: Mensagem de erro
+      description: Copie a mensagem que aparece na pré-visualização ao clicar no arquivo com erro, ou o trecho de %APPDATA%\ConversorMarkdownLight\erros.log.
+      render: text

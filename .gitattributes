@@ -1,0 +1,11 @@
+# Normaliza quebras de linha no repositório
+* text=auto eol=lf
+
+# Arquivos do Windows mantêm CRLF
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Binários
+*.png binary
+*.ico binary
+*.exe binary
