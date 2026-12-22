@@ -573,32 +573,87 @@ internal static class PowerPoint
         Md.Escapar(string.Concat(p.Descendants<A.Text>().Select(t => t.Text)).Trim());
 }
 
-/// <summary>PDF: texto de cada página na ordem de leitura. PDFs só de imagem ainda não têm OCR.</summary>
+/// <summary>
+/// PDF: texto de cada página na ordem de leitura. Páginas sem texto selecionável (digitalizadas ou fotos)
+/// são desenhadas como imagem e passam pelo OCR do Windows.
+/// </summary>
 internal static class Pdf
 {
-    public static string Converter(string caminho, CancellationToken ct)
+    public static async Task<string> ConverterAsync(string caminho, CancellationToken ct)
+    {
+        var paginas = LerTexto(caminho, ct);
+        var semTexto = Enumerable.Range(0, paginas.Count).Where(i => PareceSemTexto(paginas[i])).ToList();
+        if (semTexto.Count == 0)
+            return Juntar(paginas, comTitulos: false);
+
+        Dictionary<int, string> lidas;
+        try
+        {
+            lidas = await Ocr.PaginasDePdfAsync(caminho, semTexto, ct).ConfigureAwait(false);
+        }
+        catch (ConversaoException) when (paginas.Any(p => p is not null))
+        {
+            return Juntar(paginas, comTitulos: false); // sem OCR (ex.: nenhum idioma instalado): fica o texto que havia
+        }
+        // O OCR só substitui o texto da página quando achou algo; senão fica o pouco que havia (ex.: "Fim").
+        foreach (var (i, texto) in lidas)
+            if (!string.IsNullOrWhiteSpace(texto))
+                paginas[i] = texto;
+        if (paginas.All(p => p is null))
+            throw new ConversaoException("o PDF não tem texto selecionável e o OCR não encontrou texto nas páginas.");
+
+        // Com OCR, cada página ganha um título: assim dá para achar no .md o que veio de qual folha.
+        return Juntar(paginas, comTitulos: true);
+    }
+
+    /// <summary>Texto de cada página, ou <c>null</c> quando a página não tem texto selecionável.</summary>
+    private static List<string?> LerTexto(string caminho, CancellationToken ct)
     {
         try
         {
             using var pdf = PdfDocument.Open(caminho);
-            var sb = new StringBuilder();
+            var paginas = new List<string?>();
+            long total = 0;
             foreach (var pagina in pdf.GetPages())
             {
                 ct.ThrowIfCancellationRequested();
                 var texto = ContentOrderTextExtractor.GetText(pagina);
-                if (!string.IsNullOrWhiteSpace(texto))
-                    sb.Append(texto.Trim()).Append("\n\n");
-                Md.VerificarTamanho(sb);
+                paginas.Add(string.IsNullOrWhiteSpace(texto) ? null : texto.Trim());
+                total += texto?.Length ?? 0;
+                if (total > Conversor.LimiteSaida)
+                    throw Md.SaidaGrandeDemais();
             }
-            if (sb.Length == 0)
-                throw new ConversaoException(
-                    "o PDF não tem texto selecionável (parece digitalizado); OCR de PDF ainda não está na versão light.");
-            return sb.ToString();
+            return paginas;
         }
         catch (PdfDocumentEncryptedException e)
         {
             throw new ConversaoException("o PDF está protegido por senha.", e);
         }
+    }
+
+    /// <summary>Menos letras/dígitos que isso: folha escaneada com só um número de página ou carimbo.</summary>
+    internal const int MinimoDeCaracteres = 10;
+
+    /// <summary>
+    /// Uma folha escaneada às vezes traz um número de página ou carimbo selecionável; isso não conta
+    /// como texto da página, que então passa pelo OCR.
+    /// </summary>
+    internal static bool PareceSemTexto(string? texto) =>
+        texto is null || texto.Count(char.IsLetterOrDigit) < MinimoDeCaracteres;
+
+    private static string Juntar(List<string?> paginas, bool comTitulos)
+    {
+        var sb = new StringBuilder();
+        for (var i = 0; i < paginas.Count; i++)
+        {
+            if (comTitulos)
+                sb.Append("## Página ").Append(i + 1).Append("\n\n")
+                  .Append(paginas[i] ?? "*(nenhum texto encontrado nesta página)*").Append("\n\n");
+            else if (paginas[i] is { } texto)
+                sb.Append(texto).Append("\n\n");
+            Md.VerificarTamanho(sb);
+        }
+        return sb.ToString();
     }
 }
 

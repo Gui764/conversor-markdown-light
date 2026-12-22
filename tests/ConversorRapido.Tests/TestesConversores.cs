@@ -215,15 +215,167 @@ public sealed class TestesConversores : IDisposable
     }
 
     [Fact]
-    public async Task Pdf_sem_texto_explica_que_falta_ocr()
+    public async Task Pdf_em_branco_explica_que_nem_o_ocr_achou_texto()
     {
-        var arq = Caminho("digitalizado.pdf");
+        var arq = Caminho("em-branco.pdf");
         var construtor = new PdfDocumentBuilder();
         construtor.AddPage(PageSize.A4);
         await File.WriteAllBytesAsync(arq, construtor.Build());
 
         var erro = await Assert.ThrowsAsync<ConversaoException>(() => Md(arq));
-        Assert.Contains("não tem texto selecionável", erro.Message);
+        Assert.Contains("OCR não encontrou texto", erro.Message);
+    }
+
+    /// <summary>PNG com uma linha de texto grande, como uma folha digitalizada.</summary>
+    private static byte[] ImagemComTexto(string texto)
+    {
+        using var bmp = new Bitmap(1600, 300);
+        using (var g = Graphics.FromImage(bmp))
+        using (var fonte = new Font("Arial", 60, FontStyle.Bold))
+        {
+            g.Clear(Color.White);
+            g.DrawString(texto, fonte, Brushes.Black, 30, 90);
+        }
+        using var ms = new MemoryStream();
+        bmp.Save(ms, ImageFormat.Png);
+        return ms.ToArray();
+    }
+
+    [Fact]
+    public async Task Pdf_digitalizado_passa_pelo_ocr()
+    {
+        var arq = Caminho("digitalizado.pdf");
+        var construtor = new PdfDocumentBuilder();
+        construtor.AddPage(PageSize.A4)
+            .AddPng(ImagemComTexto("CONVERSOR RAPIDO 2026"), new PdfRectangle(20, 600, 575, 704));
+        await File.WriteAllBytesAsync(arq, construtor.Build());
+
+        var md = await Md(arq);
+
+        Assert.StartsWith("## Página 1\n", md);
+        Assert.Contains("CONVERSOR", md);
+    }
+
+    [Fact]
+    public async Task Pdf_digitalizado_com_numero_de_pagina_selecionavel_passa_pelo_ocr()
+    {
+        var arq = Caminho("com-numero.pdf");
+        var construtor = new PdfDocumentBuilder();
+        var fonte = construtor.AddStandard14Font(Standard14Font.Helvetica);
+        var pagina = construtor.AddPage(PageSize.A4);
+        pagina.AddPng(ImagemComTexto("CONVERSOR RAPIDO 2026"), new PdfRectangle(20, 600, 575, 704));
+        pagina.AddText("12", 10, new PdfPoint(290, 30), fonte);
+        await File.WriteAllBytesAsync(arq, construtor.Build());
+
+        Assert.Contains("CONVERSOR", await Md(arq));
+    }
+
+    [Fact]
+    public async Task Pagina_curta_de_verdade_nao_some_quando_o_ocr_nao_acha_nada()
+    {
+        var arq = Caminho("curta.pdf");
+        var construtor = new PdfDocumentBuilder();
+        var fonte = construtor.AddStandard14Font(Standard14Font.Helvetica);
+        construtor.AddPage(PageSize.A4).AddText("Fim", 4, new PdfPoint(25, 700), fonte); // pequeno demais para o OCR
+        await File.WriteAllBytesAsync(arq, construtor.Build());
+
+        Assert.Contains("Fim", await Md(arq));
+    }
+
+    [Fact]
+    public void Ocr_junta_linhas_na_mesma_altura()
+    {
+        var caixas = new Ocr.Caixa[]
+        {
+            new(100, 100, 900, 130, "Questão 1 – Base e coordenadas"), new(1400, 98, 1600, 128, "2,0 pontos"),
+            new(700, 200, 720, 225, "2"), new(600, 202, 620, 227, "1"), // linha de uma matriz, fora de ordem
+            new(600, 240, 620, 265, "3"), new(700, 238, 720, 263, "6"),
+        };
+        Assert.Equal(
+            ["Questão 1 – Base e coordenadas 2,0 pontos", "1 2", "3 6"],
+            Ocr.JuntarNaMesmaAltura(caixas, 1700));
+    }
+
+    [Fact]
+    public void Ocr_nao_mistura_duas_colunas_de_texto()
+    {
+        var caixas = new Ocr.Caixa[]
+        {
+            new(50, 100, 800, 130, "fim da frase da coluna esquerda"),
+            new(900, 102, 1650, 132, "começo da frase da coluna direita"),
+        };
+        Assert.Equal(
+            ["fim da frase da coluna esquerda", "começo da frase da coluna direita"],
+            Ocr.JuntarNaMesmaAltura(caixas, 1700));
+    }
+
+    [Fact]
+    public void Ocr_colchete_alto_nao_junta_as_linhas_da_matriz()
+    {
+        var caixas = new Ocr.Caixa[]
+        {
+            new(580, 190, 595, 280, "["), // colchete que cobre as 2 linhas
+            new(600, 200, 620, 225, "1"), new(700, 200, 720, 225, "2"),
+            new(600, 240, 620, 265, "3"), new(700, 240, 720, 265, "6"),
+        };
+        var linhas = Ocr.JuntarNaMesmaAltura(caixas, 1700);
+        Assert.Contains("1 2", linhas);
+        Assert.Contains("3 6", linhas);
+    }
+
+    [Fact]
+    public void Ocr_fim_de_paragrafo_nao_se_junta_com_a_outra_coluna()
+    {
+        var caixas = new Ocr.Caixa[]
+        {
+            new(50, 60, 800, 90, "linha inteira da coluna esquerda"),
+            new(900, 60, 1650, 90, "linha inteira da coluna direita"),
+            new(50, 100, 250, 130, "do tema."), // fim curto do parágrafo
+            new(900, 102, 1650, 132, "outra frase da coluna direita"),
+        };
+        Assert.Equal(
+            ["linha inteira da coluna esquerda", "linha inteira da coluna direita", "do tema.", "outra frase da coluna direita"],
+            Ocr.JuntarNaMesmaAltura(caixas, 1700));
+    }
+
+    [Fact]
+    public void Ocr_tres_colunas_estreitas_nao_se_misturam()
+    {
+        var caixas = new List<Ocr.Caixa>();
+        var esperado = new List<string>();
+        for (var linha = 0; linha < 3; linha++)
+            for (var col = 0; col < 3; col++)
+            {
+                double x = 50 + 550 * col, y = 100 + 40 * linha;
+                caixas.Add(new(x, y, x + 450, y + 30, $"c{col}l{linha}")); // 450 px < 30% de 1700
+                esperado.Add($"c{col}l{linha}");
+            }
+        Assert.Equal(esperado, Ocr.JuntarNaMesmaAltura(caixas, 1700));
+    }
+
+    [Fact]
+    public void Ocr_caixa_sem_altura_fica_sozinha()
+    {
+        var caixas = new Ocr.Caixa[] { new(100, 100, 300, 130, "título"), new(400, 110, 500, 110, "_") };
+        Assert.Equal(["título", "_"], Ocr.JuntarNaMesmaAltura(caixas, 1700));
+    }
+
+    [Fact]
+    public async Task Pdf_misto_mantem_texto_e_le_a_pagina_digitalizada()
+    {
+        var arq = Caminho("misto.pdf");
+        var construtor = new PdfDocumentBuilder();
+        var fonte = construtor.AddStandard14Font(Standard14Font.Helvetica);
+        construtor.AddPage(PageSize.A4).AddText("Pagina digitada", 12, new PdfPoint(25, 700), fonte);
+        construtor.AddPage(PageSize.A4)
+            .AddPng(ImagemComTexto("CONVERSOR RAPIDO 2026"), new PdfRectangle(20, 600, 575, 704));
+        await File.WriteAllBytesAsync(arq, construtor.Build());
+
+        var md = await Md(arq);
+
+        Assert.Contains("## Página 1\n\nPagina digitada", md);
+        Assert.Contains("## Página 2", md);
+        Assert.Contains("CONVERSOR", md[md.IndexOf("## Página 2", StringComparison.Ordinal)..]);
     }
 
     // ---------- HTML, CSV, JSON, texto ----------

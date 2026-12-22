@@ -44,7 +44,7 @@ public static partial class Conversor
         [".docx"] = Sincrono(Word.Converter),
         [".xlsx"] = Sincrono(Excel.Converter),
         [".pptx"] = Sincrono(PowerPoint.Converter),
-        [".pdf"] = Sincrono(Pdf.Converter),
+        [".pdf"] = Pdf.ConverterAsync,
         [".html"] = Sincrono(Html.Converter),
         [".htm"] = Sincrono(Html.Converter),
         [".csv"] = Sincrono(Csv.Converter),
