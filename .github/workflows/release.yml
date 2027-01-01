@@ -51,7 +51,7 @@ jobs:
           "PACOTE=$nome" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Publicar a release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: Conversor Markdown Light ${{ github.ref_name }}
           generate_release_notes: true
